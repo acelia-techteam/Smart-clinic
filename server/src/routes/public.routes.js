@@ -5,6 +5,7 @@ const { checkPgHealth } = require('../db/pgClient');
 const { getRedisStatus } = require('../services/redisService');
 const { getJobQueueStatus } = require('../services/jobQueueService');
 const { getTrafficCircuitState } = require('../services/trafficService');
+const { hasLiveSmsGateway, hasLiveEmailGateway } = require('../services/messagingService');
 const { ok, fail } = require('../middleware/auth');
 
 const router = createAsyncRouter();
@@ -30,6 +31,8 @@ router.get('/health', async (_req, res) => {
 
 router.get('/system/integrations-status', async (_req, res) => {
   const [pg, redis] = await Promise.all([checkPgHealth(), getRedisStatus()]);
+  const smsGw = hasLiveSmsGateway();
+  const emailGw = hasLiveEmailGateway();
   return ok(res, {
     environment: env.NODE_ENV,
     demo_mode: env.IS_DEMO_ENV,
@@ -41,7 +44,8 @@ router.get('/system/integrations-status', async (_req, res) => {
       { code: 'GOOGLE_ROUTES_API', configured: Boolean(env.GOOGLE_MAPS_API_KEY), mode: env.GOOGLE_MAPS_API_KEY ? 'LIVE_CONFIGURED' : 'HAVERSINE_FALLBACK' },
       { code: 'ABDM_ABHA', configured: Boolean(env.ABDM_CLIENT_ID && env.ABDM_CLIENT_SECRET), mode: env.ABDM_CLIENT_ID ? 'SANDBOX_CONFIGURED' : 'FHIR_EXPORT_ONLY_UNREGISTERED' },
       { code: 'WHATSAPP_BUSINESS', configured: Boolean(env.WHATSAPP_API_TOKEN), mode: env.WHATSAPP_API_TOKEN ? 'LIVE_CONFIGURED' : 'SANDBOX_WEBHOOK_LOG_ONLY' },
-      { code: 'SMS_DLT_GATEWAY', configured: Boolean(env.SMS_GATEWAY_API_KEY), mode: env.SMS_GATEWAY_API_KEY ? 'LIVE_CONFIGURED' : 'DEMO_FIXED_OTP_ONLY' },
+      { code: 'SMS_DLT_GATEWAY', configured: smsGw.configured, provider: smsGw.provider, mode: smsGw.configured ? `LIVE_${smsGw.provider}_CONFIGURED` : 'DEMO_FIXED_OTP_ONLY' },
+      { code: 'EMAIL_SMTP_GATEWAY', configured: emailGw.configured, provider: emailGw.provider, mode: emailGw.configured ? `LIVE_${emailGw.provider}_CONFIGURED` : 'DEMO_FIXED_OTP_ONLY' },
       { code: 'FIREBASE_FCM', configured: Boolean(env.FIREBASE_PROJECT_ID), mode: env.FIREBASE_PROJECT_ID ? 'CONFIGURED' : 'LOCAL_NOTIFICATION_ONLY' },
       { code: 'WEBRTC_TURN', configured: Boolean(env.WEBRTC_TURN_URL), mode: env.WEBRTC_TURN_URL ? 'STUN_AND_TURN' : 'STUN_SIGNALING_ONLY' },
       { code: 'AADHAAR_ESIGN_DSC', configured: Boolean(env.AADHAAR_ESIGN_PROVIDER), mode: env.AADHAAR_ESIGN_PROVIDER ? 'DSC_CONFIGURED' : 'SHA256_TAMPER_DIGEST_ONLY' },

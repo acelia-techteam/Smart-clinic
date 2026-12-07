@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter, useParams } from 'next/navigation';
 import { CheckCircle2, Lock, ShieldAlert, UserCheck } from 'lucide-react';
@@ -18,21 +18,33 @@ export default function AuthFlowScreen() {
 
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
-  const [otp, setOtp] = useState('123456');
+  const [otp, setOtp] = useState('');
   const [challengeToken, setChallengeToken] = useState('');
   const [otpSent, setOtpSent] = useState(false);
+  const [deliveryInfo, setDeliveryInfo] = useState(null);
+  const [cooldown, setCooldown] = useState(0);
   const [newPassword, setNewPassword] = useState('');
   const [msg, setMsg] = useState('');
+  const [isErr, setIsErr] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (cooldown <= 0) return undefined;
+    const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [cooldown]);
 
   const handleForgot = async (e) => {
     e.preventDefault();
     setLoading(true);
     setMsg('');
+    setIsErr(false);
     try {
       const r = await api.post('/auth/forgot-password', { identifier: phone, phone_number: phone });
-      setMsg(r.message);
+      setDeliveryInfo(r);
+      setMsg(r.sandbox_hint ? `${r.message} (${r.sandbox_hint})` : r.message);
     } catch (err) {
+      setIsErr(true);
       setMsg(err.message);
     } finally {
       setLoading(false);
@@ -42,11 +54,14 @@ export default function AuthFlowScreen() {
   const handleReset = async (e) => {
     e.preventDefault();
     setLoading(true);
+    setMsg('');
+    setIsErr(false);
     try {
       const r = await api.post('/auth/reset-password', { phone_number: phone, otp_code: otp, new_password: newPassword });
       setMsg(r.message);
       notify('Password reset complete', 'success');
     } catch (err) {
+      setIsErr(true);
       setMsg(err.message);
     } finally {
       setLoading(false);
@@ -113,7 +128,7 @@ export default function AuthFlowScreen() {
             <form onSubmit={handleReset} className="stackMd">
               <InputField label="Registered Mobile Number" required value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="9876543210" />
               <div>
-                <span style={{ fontSize: '0.84rem', fontWeight: 600, display: 'block', marginBottom: 6 }}>6-Digit Recovery OTP (Sandbox: 123456)</span>
+                <span style={{ fontSize: '0.84rem', fontWeight: 600, display: 'block', marginBottom: 6 }}>6-Digit Recovery OTP</span>
                 <OtpInput value={otp} onChange={setOtp} />
               </div>
               <PasswordField label="New Password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} showStrength required />
@@ -140,11 +155,15 @@ export default function AuthFlowScreen() {
                     onClick={async () => {
                       setLoading(true);
                       setMsg('');
+                      setIsErr(false);
                       try {
-                        await api.post('/auth/request-otp', { phone_number: phone });
+                        const res = await api.post('/auth/request-otp', { phone_number: phone, purpose: 'LOGIN' });
                         setOtpSent(true);
-                        notify('6-digit OTP requested', 'success');
+                        setDeliveryInfo(res);
+                        setCooldown(Number(res?.resend_cooldown_seconds || 30));
+                        notify(res?.sent ? `6-digit OTP sent via ${res.provider || 'SMS'}` : (res?.sandbox_hint || '6-digit OTP requested'), 'success');
                       } catch (err) {
+                        setIsErr(true);
                         setMsg(err.message);
                       } finally {
                         setLoading(false);
@@ -155,27 +174,59 @@ export default function AuthFlowScreen() {
                   </Button>
                 ) : (
                   <>
+                    <div style={{ padding: '8px 12px', borderRadius: 10, background: 'var(--color-soft-green)', fontSize: '0.8rem', color: 'var(--color-primary-dark)', fontWeight: 600 }}>
+                      {deliveryInfo?.sent
+                        ? `SMS dispatched via ${deliveryInfo.provider || 'SMS Gateway'} (${deliveryInfo.delivery_channel})`
+                        : (deliveryInfo?.sandbox_hint || 'Demo mode active — enter 123456')}
+                    </div>
                     <OtpInput value={otp} onChange={setOtp} />
-                    <Button
-                      variant="primary"
-                      loading={loading}
-                      onClick={async () => {
-                        setLoading(true);
-                        setMsg('');
-                        try {
-                          const data = await api.post('/auth/verify-otp', { phone_number: phone, otp_code: otp });
-                          const signedUser = loginWithAuthPayload(data);
-                          notify('OTP verified', 'success');
-                          router.push(ROLE_HOME_ROUTES[signedUser.role] || '/patient');
-                        } catch (err) {
-                          setMsg(err.message);
-                        } finally {
-                          setLoading(false);
-                        }
-                      }}
-                    >
-                      Verify Code
-                    </Button>
+                    <div className="rowWrap">
+                      <Button
+                        variant="primary"
+                        loading={loading}
+                        disabled={otp.length < 6}
+                        onClick={async () => {
+                          setLoading(true);
+                          setMsg('');
+                          setIsErr(false);
+                          try {
+                            const data = await api.post('/auth/verify-otp', { phone_number: phone, otp_code: otp });
+                            const signedUser = loginWithAuthPayload(data);
+                            notify('OTP verified', 'success');
+                            router.push(ROLE_HOME_ROUTES[signedUser.role] || '/patient');
+                          } catch (err) {
+                            setIsErr(true);
+                            setMsg(err.message);
+                          } finally {
+                            setLoading(false);
+                          }
+                        }}
+                      >
+                        Verify Code
+                      </Button>
+                      <Button
+                        variant="outline"
+                        disabled={cooldown > 0 || loading}
+                        onClick={async () => {
+                          setLoading(true);
+                          setMsg('');
+                          setIsErr(false);
+                          try {
+                            const res = await api.post('/auth/request-otp', { phone_number: phone, purpose: 'LOGIN' });
+                            setDeliveryInfo(res);
+                            setCooldown(Number(res?.resend_cooldown_seconds || 30));
+                            notify(res?.sent ? 'OTP re-sent' : (res?.sandbox_hint || 'OTP refreshed'), 'success');
+                          } catch (err) {
+                            setIsErr(true);
+                            setMsg(err.message);
+                          } finally {
+                            setLoading(false);
+                          }
+                        }}
+                      >
+                        {cooldown > 0 ? `Resend (${cooldown}s)` : 'Resend OTP'}
+                      </Button>
+                    </div>
                   </>
                 )}
               </div>
@@ -193,11 +244,13 @@ export default function AuthFlowScreen() {
                     }
                     setLoading(true);
                     setMsg('');
+                    setIsErr(false);
                     try {
                       const data = await api.post('/auth/mfa/verify', { mfa_challenge_token: challengeToken.trim(), mfa_code: otp });
                       const signedUser = loginWithAuthPayload(data);
                       router.push(ROLE_HOME_ROUTES[signedUser.role] || '/patient');
                     } catch (err) {
+                      setIsErr(true);
                       setMsg(err.message);
                     } finally {
                       setLoading(false);
@@ -208,7 +261,7 @@ export default function AuthFlowScreen() {
                 </Button>
               </div>
             )}
-            {msg && <p style={{ color: 'var(--color-error)', fontWeight: 600, fontSize: '0.88rem' }}>{msg}</p>}
+            {msg && <p style={{ color: isErr ? 'var(--color-error)' : 'var(--color-primary-dark)', fontWeight: 600, fontSize: '0.88rem' }}>{msg}</p>}
           </Card>
         );
       case 'verify-email':
@@ -225,10 +278,16 @@ export default function AuthFlowScreen() {
                 onClick={async () => {
                   setLoading(true);
                   setMsg('');
+                  setIsErr(false);
                   try {
-                    await api.post('/auth/request-email-otp', { email });
-                    setMsg('Verification code dispatched.');
+                    const res = await api.post('/auth/request-email-otp', { email });
+                    setMsg(
+                      res?.email_dispatched
+                        ? `Verification email sent via ${res.provider || 'Email Gateway'} (${res.delivery_channel}).`
+                        : (res?.sandbox_hint || 'Verification code ready in local demo mode.')
+                    );
                   } catch (err) {
+                    setIsErr(true);
                     setMsg(err.message);
                   } finally {
                     setLoading(false);
@@ -243,11 +302,13 @@ export default function AuthFlowScreen() {
                 onClick={async () => {
                   setLoading(true);
                   setMsg('');
+                  setIsErr(false);
                   try {
                     await api.post('/auth/verify-email', { email, verification_code: otp });
                     notify('Email verified', 'success');
                     router.push('/login');
                   } catch (err) {
+                    setIsErr(true);
                     setMsg(err.message);
                   } finally {
                     setLoading(false);
@@ -257,7 +318,7 @@ export default function AuthFlowScreen() {
                 Verify Email
               </Button>
             </div>
-            {msg && <p style={{ fontWeight: 600, fontSize: '0.88rem' }}>{msg}</p>}
+            {msg && <p style={{ color: isErr ? 'var(--color-error)' : 'var(--color-primary-dark)', fontWeight: 600, fontSize: '0.88rem' }}>{msg}</p>}
           </Card>
         );
       case 'activate':

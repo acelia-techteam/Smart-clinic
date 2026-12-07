@@ -375,3 +375,99 @@ test('Phase 3-4: Zero-PHI Display, Kiosk Booking-Ref, Branch Queue Action, Polic
   // Cancel patient test slot cleanly so repeated runs remain clean
   await req('POST', `/patient/appointments/${aptId}/cancel`, { token: pat1Token, body: { reason: 'Cleanup' } });
 });
+
+test('Phase 1 Upgrade: 2-Step OTP Signup, Live SMS/Email Gateway Dispatch & Failure Handling', async () => {
+  const { hasLiveSmsGateway, hasLiveEmailGateway } = require('../server/src/services/messagingService');
+
+  // 1. Telemetry includes both SMS_DLT_GATEWAY and EMAIL_SMTP_GATEWAY
+  const statusRes = await req('GET', '/system/integrations-status');
+  assert.equal(statusRes.status, 200);
+  const codes = statusRes.json.data.external_integrations.map((x) => x.code);
+  assert.ok(codes.includes('SMS_DLT_GATEWAY'));
+  assert.ok(codes.includes('EMAIL_SMTP_GATEWAY'));
+  assert.equal(hasLiveSmsGateway().configured, false);
+  assert.equal(hasLiveEmailGateway().configured, false);
+
+  // 2. Signup rejects short passwords & mismatched OTP, then succeeds with verified OTP
+  const signupPhone = `94${String(Date.now()).slice(-8)}`;
+  const signupEmail = `signup_${Date.now()}@example.in`;
+  const otpReq = await req('POST', '/auth/request-otp', { body: { phone_number: signupPhone, purpose: 'SIGNUP' } });
+  assert.equal(otpReq.status, 200);
+  assert.equal(otpReq.json.data.delivery_channel, 'DEMO_LOCAL_ONLY');
+
+  const weakRes = await req('POST', '/auth/register', {
+    body: { full_name: 'Weak Pass', phone_number: signupPhone, email: signupEmail, password: 'short', dpdp_consent: true },
+  });
+  assert.equal(weakRes.status, 400);
+
+  const badOtpReg = await req('POST', '/auth/register', {
+    body: { full_name: 'OTP Reg Patient', phone_number: signupPhone, email: signupEmail, password: 'StrongSignup@2026', role: 'PATIENT', dpdp_consent: true, otp_code: '999999' },
+  });
+  assert.equal(badOtpReg.status, 401);
+
+  const goodOtpReg = await req('POST', '/auth/register', {
+    body: { full_name: 'OTP Reg Patient', phone_number: signupPhone, email: signupEmail, password: 'StrongSignup@2026', role: 'PATIENT', dpdp_consent: true, otp_code: '123456' },
+  });
+  assert.equal(goodOtpReg.status, 201);
+  assert.ok(goodOtpReg.json.data.access_token);
+
+  // 3. With live Twilio & Resend env configured, request-otp & request-email-otp generate dynamic non-123456 codes and dispatch
+  const origFetch = globalThis.fetch;
+  const capturedPayloads = [];
+  process.env.TWILIO_ACCOUNT_SID = 'ACtest_sid_0001';
+  process.env.TWILIO_AUTH_TOKEN = 'test_twilio_token';
+  process.env.TWILIO_FROM_NUMBER = '+15005550006';
+  process.env.RESEND_API_KEY = 're_test_key_0001';
+  try {
+    assert.deepEqual(hasLiveSmsGateway(), { configured: true, provider: 'TWILIO' });
+    assert.deepEqual(hasLiveEmailGateway(), { configured: true, provider: 'RESEND' });
+
+    globalThis.fetch = async (url, opts) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith('https://api.twilio.com') || urlStr.startsWith('https://api.resend.com')) {
+        capturedPayloads.push({ url: urlStr, body: opts?.body || '' });
+        if (urlStr.includes('fail_now')) return new Response('upstream error', { status: 500 });
+        return new Response(JSON.stringify({ sid: 'SMtest', id: 're_test' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(url, opts);
+    };
+
+    const livePhone = `93${String(Date.now()).slice(-8)}`;
+    const liveSmsRes = await req('POST', '/auth/request-otp', { body: { phone_number: livePhone, purpose: 'LOGIN' } });
+    assert.equal(liveSmsRes.status, 200);
+    assert.equal(liveSmsRes.json.data.sent, true);
+    assert.equal(liveSmsRes.json.data.delivery_channel, 'EXTERNAL_TWILIO_SMS_SENT');
+    assert.equal(liveSmsRes.json.data.sandbox_hint, undefined);
+
+    const smsEntry = capturedPayloads.find((p) => p.url.startsWith('https://api.twilio.com'));
+    assert.ok(smsEntry, 'Expected outbound Twilio fetch');
+    const smsBody = new URLSearchParams(smsEntry.body).get('Body') || '';
+    const smsCode = smsBody.match(/OTP is (\d{6})/)?.[1];
+    assert.ok(smsCode, 'Expected 6-digit OTP in Twilio SMS payload');
+
+    const badVerify = await req('POST', '/auth/verify-otp', { body: { phone_number: livePhone, otp_code: '000000' } });
+    assert.equal(badVerify.status, 401);
+    const liveVerify = await req('POST', '/auth/verify-otp', { body: { phone_number: livePhone, otp_code: smsCode, full_name: 'Live SMS User' } });
+    assert.equal(liveVerify.status, 200);
+    assert.equal(liveVerify.json.data.user.full_name, 'Live SMS User');
+
+    // Upstream SMS failure surfaces 502 SMS_DELIVERY_FAILED instead of faking success
+    process.env.TWILIO_ACCOUNT_SID = 'ACfail_now';
+    const failSmsRes = await req('POST', '/auth/request-otp', { body: { phone_number: `92${String(Date.now()).slice(-8)}`, purpose: 'LOGIN' } });
+    assert.equal(failSmsRes.status, 502);
+    assert.equal(failSmsRes.json.error.code, 'SMS_DELIVERY_FAILED');
+
+    const liveMailAddr = `live_mail_${Date.now()}@example.in`;
+    const liveEmailRes = await req('POST', '/auth/request-email-otp', { body: { email: liveMailAddr } });
+    assert.equal(liveEmailRes.status, 200);
+    assert.equal(liveEmailRes.json.data.email_dispatched, true);
+    assert.equal(liveEmailRes.json.data.delivery_channel, 'EXTERNAL_RESEND_EMAIL_SENT');
+    assert.equal(liveEmailRes.json.data.sandbox_hint, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+    delete process.env.TWILIO_ACCOUNT_SID;
+    delete process.env.TWILIO_AUTH_TOKEN;
+    delete process.env.TWILIO_FROM_NUMBER;
+    delete process.env.RESEND_API_KEY;
+  }
+});

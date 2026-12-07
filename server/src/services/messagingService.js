@@ -1,6 +1,49 @@
+const nodemailer = require('nodemailer');
 const env = require('../config/env');
 const { getDb, uuid, nowIso, withSystemRlsBypass } = require('../db/database');
 const { enqueueJob } = require('./jobQueueService');
+
+let cachedSmtpTransporter = null;
+let cachedSmtpKey = '';
+
+function cfgVal(key) {
+  return process.env[key] !== undefined ? process.env[key] : env[key];
+}
+
+function hasLiveSmsGateway() {
+  const provider = String(cfgVal('SMS_GATEWAY_PROVIDER') || '').trim().toUpperCase();
+  const twilioSid = String(cfgVal('TWILIO_ACCOUNT_SID') || '').trim();
+  const twilioToken = String(cfgVal('TWILIO_AUTH_TOKEN') || '').trim();
+  const twilioFrom = String(cfgVal('TWILIO_FROM_NUMBER') || '').trim();
+  const msg91Key = String(cfgVal('SMS_GATEWAY_API_KEY') || '').trim();
+
+  const hasTwilio = Boolean(twilioSid && twilioToken && twilioFrom);
+  const hasMsg91 = Boolean(msg91Key);
+
+  if (provider === 'TWILIO' && hasTwilio) return { configured: true, provider: 'TWILIO' };
+  if (provider === 'MSG91' && hasMsg91) return { configured: true, provider: 'MSG91' };
+  if (hasTwilio) return { configured: true, provider: 'TWILIO' };
+  if (hasMsg91) return { configured: true, provider: 'MSG91' };
+  return { configured: false, provider: null };
+}
+
+function hasLiveEmailGateway() {
+  const provider = String(cfgVal('EMAIL_PROVIDER') || '').trim().toUpperCase();
+  const resendKey = String(cfgVal('RESEND_API_KEY') || '').trim();
+  const smtpUrl = String(cfgVal('SMTP_URL') || '').trim();
+  const smtpHost = String(cfgVal('SMTP_HOST') || '').trim();
+  const smtpUser = String(cfgVal('SMTP_USER') || '').trim();
+  const smtpPass = String(cfgVal('SMTP_PASS') || '').trim();
+
+  const hasResend = Boolean(resendKey);
+  const hasSmtp = Boolean(smtpUrl || (smtpHost && smtpUser && smtpPass));
+
+  if (provider === 'RESEND' && hasResend) return { configured: true, provider: 'RESEND' };
+  if (provider === 'SMTP' && hasSmtp) return { configured: true, provider: 'SMTP' };
+  if (hasResend) return { configured: true, provider: 'RESEND' };
+  if (hasSmtp) return { configured: true, provider: 'SMTP' };
+  return { configured: false, provider: null };
+}
 
 const DLT_DEFAULT_TEMPLATES = [
   {
@@ -72,47 +115,131 @@ async function registerDeviceToken({ userId, platform = 'ANDROID', fcmToken, dev
 
 async function sendSmsGateway({ phone, message, dltTemplateId = '' }) {
   const cleanPhone = String(phone || '').replace(/\D/g, '');
-  if (!cleanPhone) return { sent: false, status: 'SKIPPED_NO_PHONE' };
+  if (!cleanPhone) return { sent: false, status: 'SKIPPED_NO_PHONE', provider: null };
 
-  if (env.SMS_GATEWAY_PROVIDER === 'TWILIO' && env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_FROM_NUMBER) {
+  const gw = hasLiveSmsGateway();
+  if (!gw.configured) {
+    return { sent: false, status: 'LOCAL_SANDBOX_LOG_ONLY', provider: null };
+  }
+
+  const formattedE164 = cleanPhone.startsWith('91') && cleanPhone.length === 12
+    ? `+${cleanPhone}`
+    : (String(phone || '').trim().startsWith('+') ? String(phone || '').trim() : `+91${cleanPhone.slice(-10)}`);
+
+  if (gw.provider === 'TWILIO') {
+    const sid = String(cfgVal('TWILIO_ACCOUNT_SID')).trim();
+    const token = String(cfgVal('TWILIO_AUTH_TOKEN')).trim();
+    const from = String(cfgVal('TWILIO_FROM_NUMBER')).trim();
     try {
-      const auth = Buffer.from(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`).toString('base64');
+      const auth = Buffer.from(`${sid}:${token}`).toString('base64');
       const form = new URLSearchParams({
-        To: cleanPhone.startsWith('91') && cleanPhone.length === 12 ? `+${cleanPhone}` : `+91${cleanPhone.slice(-10)}`,
-        From: env.TWILIO_FROM_NUMBER,
+        To: formattedE164,
+        From: from,
         Body: message,
       });
-      const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`, {
+      const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
         method: 'POST',
         headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: form.toString(),
       });
-      return { sent: resp.ok, status: resp.ok ? 'EXTERNAL_TWILIO_SMS_SENT' : `EXTERNAL_TWILIO_HTTP_${resp.status}` };
-    } catch (_) {
-      return { sent: false, status: 'EXTERNAL_TWILIO_SMS_FAILED' };
+      const raw = await resp.text().catch(() => '');
+      return {
+        sent: resp.ok,
+        provider: 'TWILIO',
+        status: resp.ok ? 'EXTERNAL_TWILIO_SMS_SENT' : `EXTERNAL_TWILIO_HTTP_${resp.status}`,
+        error: resp.ok ? undefined : raw.slice(0, 200),
+      };
+    } catch (err) {
+      return { sent: false, provider: 'TWILIO', status: 'EXTERNAL_TWILIO_SMS_FAILED', error: err.message };
     }
   }
 
-  if (env.SMS_GATEWAY_API_KEY) {
+  if (gw.provider === 'MSG91') {
+    const msg91Key = String(cfgVal('SMS_GATEWAY_API_KEY')).trim();
     try {
       const resp = await fetch('https://control.msg91.com/api/v5/flow/', {
         method: 'POST',
-        headers: { authkey: env.SMS_GATEWAY_API_KEY, 'Content-Type': 'application/json' },
+        headers: { authkey: msg91Key, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           template_id: dltTemplateId || 'OTP_LOGIN',
-          sender: env.SMS_SENDER_ID || 'SMRTCL',
+          sender: cfgVal('SMS_SENDER_ID') || 'SMRTCL',
           short_url: '0',
           mobiles: cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone,
           VAR1: message,
         }),
       });
-      return { sent: resp.ok, status: resp.ok ? 'EXTERNAL_MSG91_SMS_SENT' : `EXTERNAL_MSG91_HTTP_${resp.status}` };
-    } catch (_) {
-      return { sent: false, status: 'EXTERNAL_MSG91_SMS_FAILED' };
+      const raw = await resp.text().catch(() => '');
+      return {
+        sent: resp.ok,
+        provider: 'MSG91',
+        status: resp.ok ? 'EXTERNAL_MSG91_SMS_SENT' : `EXTERNAL_MSG91_HTTP_${resp.status}`,
+        error: resp.ok ? undefined : raw.slice(0, 200),
+      };
+    } catch (err) {
+      return { sent: false, provider: 'MSG91', status: 'EXTERNAL_MSG91_SMS_FAILED', error: err.message };
     }
   }
 
-  return { sent: false, status: 'LOCAL_SANDBOX_LOG_ONLY' };
+  return { sent: false, status: 'LOCAL_SANDBOX_LOG_ONLY', provider: null };
+}
+
+/**
+ * Dispatches transactional OTP/verification emails via configured Resend API or Nodemailer SMTP.
+ */
+async function sendEmailGateway({ to, subject, text, html }) {
+  const recipient = String(to || '').trim();
+  if (!recipient || !recipient.includes('@')) {
+    return { sent: false, status: 'SKIPPED_INVALID_EMAIL', provider: null };
+  }
+
+  const gw = hasLiveEmailGateway();
+  if (!gw.configured) {
+    return { sent: false, status: 'LOCAL_SANDBOX_LOG_ONLY', provider: null };
+  }
+
+  if (gw.provider === 'RESEND') {
+    const apiKey = String(cfgVal('RESEND_API_KEY')).trim();
+    const from = String(cfgVal('RESEND_FROM') || cfgVal('SMTP_FROM') || 'Smart Clinic OS <onboarding@resend.dev>').trim();
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from, to: [recipient], subject, text, html }),
+      });
+      const raw = await resp.text().catch(() => '');
+      return {
+        sent: resp.ok,
+        provider: 'RESEND',
+        status: resp.ok ? 'EXTERNAL_RESEND_EMAIL_SENT' : `EXTERNAL_RESEND_HTTP_${resp.status}`,
+        error: resp.ok ? undefined : raw.slice(0, 200),
+      };
+    } catch (err) {
+      return { sent: false, provider: 'RESEND', status: 'EXTERNAL_RESEND_EMAIL_FAILED', error: err.message };
+    }
+  }
+
+  try {
+    const smtpUrl = String(cfgVal('SMTP_URL') || '').trim();
+    const host = String(cfgVal('SMTP_HOST') || '').trim();
+    const port = Number(cfgVal('SMTP_PORT') || 587);
+    const secure = cfgVal('SMTP_SECURE') === true || String(cfgVal('SMTP_SECURE')).toLowerCase() === 'true' || port === 465;
+    const user = String(cfgVal('SMTP_USER') || '').trim();
+    const pass = String(cfgVal('SMTP_PASS') || '').trim();
+    const from = String(cfgVal('SMTP_FROM') || user || 'Smart Clinic OS <no-reply@smartclinicos.in>').trim();
+
+    const cacheKey = smtpUrl || `${host}:${port}:${secure}:${user}`;
+    if (!cachedSmtpTransporter || cachedSmtpKey !== cacheKey) {
+      cachedSmtpTransporter = smtpUrl
+        ? nodemailer.createTransport(smtpUrl)
+        : nodemailer.createTransport({ host, port, secure, auth: { user, pass } });
+      cachedSmtpKey = cacheKey;
+    }
+
+    const info = await cachedSmtpTransporter.sendMail({ from, to: recipient, subject, text, html });
+    return { sent: true, provider: 'SMTP', status: 'EXTERNAL_SMTP_EMAIL_SENT', messageId: info.messageId };
+  } catch (err) {
+    return { sent: false, provider: 'SMTP', status: 'EXTERNAL_SMTP_EMAIL_FAILED', error: err.message };
+  }
 }
 
 async function dispatchPatientNotification({ userId, clinicId = 'platform', title, body, category = 'QUEUE', actionUrl = '/patient/queue', idempotencyKey = null, channels = ['IN_APP', 'PUSH'] }) {
@@ -196,6 +323,9 @@ module.exports = {
   ensureDefaultDltTemplates,
   assertNoPhiNotification,
   registerDeviceToken,
+  hasLiveSmsGateway,
+  hasLiveEmailGateway,
   sendSmsGateway,
+  sendEmailGateway,
   dispatchPatientNotification,
 };

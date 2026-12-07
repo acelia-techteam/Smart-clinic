@@ -32,8 +32,10 @@ function LoginContent() {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [phone, setPhone] = useState('');
+  const [otpFullName, setOtpFullName] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [otpCode, setOtpCode] = useState('');
+  const [otpMeta, setOtpMeta] = useState(null);
   const [cooldown, setCooldown] = useState(0);
   const [mfaChallengeToken, setMfaChallengeToken] = useState('');
   const [mfaCode, setMfaCode] = useState('');
@@ -94,10 +96,16 @@ function LoginContent() {
     setError('');
     setLoading(true);
     try {
-      await api.post('/auth/request-otp', { phone_number: phone });
+      const res = await api.post('/auth/request-otp', { phone_number: phone, purpose: 'LOGIN' });
       setOtpSent(true);
-      setCooldown(30);
-      notify('6-digit OTP sent (Sandbox: 123456)', 'success');
+      setOtpMeta(res || {});
+      setCooldown(Number(res?.resend_cooldown_seconds || 30));
+      notify(
+        res?.sent
+          ? `6-digit OTP sent via ${res.provider || 'SMS'}`
+          : (res?.sandbox_hint || '6-digit OTP session ready'),
+        'success'
+      );
     } catch (err) {
       setError(err.message);
     } finally {
@@ -110,7 +118,11 @@ function LoginContent() {
     setError('');
     setLoading(true);
     try {
-      const data = await api.post('/auth/verify-otp', { phone_number: phone, otp_code: otpCode });
+      const data = await api.post('/auth/verify-otp', {
+        phone_number: phone,
+        otp_code: otpCode,
+        ...(otpFullName.trim() ? { full_name: otpFullName.trim() } : {}),
+      });
       const user = loginWithAuthPayload(data);
       notify(`Signed in as ${user.full_name}`, 'success');
       navigatePostLogin(user);
@@ -263,21 +275,33 @@ function LoginContent() {
                     onChange={(e) => setPhone(e.target.value)}
                     placeholder="9876543210"
                     required
-                    hint="Enter your registered Indian mobile number. Sandbox OTP is 123456."
+                    hint="Enter your registered Indian mobile number to receive a 6-digit verification code."
                   />
                   <Button type="submit" variant="primary" size="lg" fullWidth loading={loading}>Send 6-Digit OTP</Button>
                 </form>
               ) : (
                 <form onSubmit={handleVerifyOtp} className="stackMd">
                   <div className="rowBetween" style={{ fontSize: '0.84rem' }}>
-                    <span>Code sent to <strong>{phone}</strong></span>
-                    <button type="button" onClick={() => setOtpSent(false)} style={{ background: 'none', border: 'none', color: 'var(--color-primary-dark)', fontWeight: 600, cursor: 'pointer' }}>
+                    <span>Code requested for <strong>{phone}</strong></span>
+                    <button type="button" onClick={() => { setOtpSent(false); setOtpCode(''); setOtpMeta(null); }} style={{ background: 'none', border: 'none', color: 'var(--color-primary-dark)', fontWeight: 600, cursor: 'pointer' }}>
                       Change
                     </button>
                   </div>
+                  <div style={{ padding: '8px 12px', borderRadius: 10, background: 'var(--color-soft-green)', fontSize: '0.8rem', color: 'var(--color-primary-dark)', fontWeight: 600 }}>
+                    {otpMeta?.sent
+                      ? `SMS dispatched via ${otpMeta.provider || 'SMS Gateway'} (${otpMeta.delivery_channel})`
+                      : (otpMeta?.sandbox_hint || 'Demo mode active (no SMS gateway configured in server/.env)')}
+                  </div>
                   <OtpInput value={otpCode} onChange={setOtpCode} />
+                  <InputField
+                    id="otp_full_name"
+                    label="Full Name (optional for new accounts)"
+                    value={otpFullName}
+                    onChange={(e) => setOtpFullName(e.target.value)}
+                    placeholder="e.g. Rajesh Varma"
+                  />
                   <div className="rowBetween" style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)' }}>
-                    <span>OTP expires in 120s (Sandbox: 123456)</span>
+                    <span>OTP expires in 120s</span>
                     <button
                       type="button"
                       disabled={cooldown > 0}
