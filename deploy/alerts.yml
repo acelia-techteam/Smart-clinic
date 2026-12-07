@@ -1,0 +1,29 @@
+groups:
+  - name: smart_clinic_os_alerts
+    rules:
+      - alert: SmartClinicApiDown
+        expr: up{job="smart-clinic-os-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Smart Clinic OS API backend is unreachable"
+          description: "Prometheus failed to scrape /metrics on api:5050 for 60s."
+
+      - alert: HighMemoryUsage
+        expr: scos_process_memory_bytes > 800000000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node.js heap memory exceeded 800 MB"
+          description: "Inspect socket connections and PDF/upload memory pressure."
+
+      - alert: SocketConnectionSpike
+        expr: scos_active_socket_connections > 5000
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Active Socket.IO connections exceeded 5000"
+          description: "Enable Redis Socket.IO adapter across multiple API replicas."

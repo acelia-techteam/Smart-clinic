@@ -1,0 +1,59 @@
+# Local runtime databases, logs, artifacts, and secrets (existing rules preserved)
+.pgdata/
+*.db
+*.db-wal
+*.db-shm
+server/data/
+server/storage/
+server/.env
+.env
+.env.local
+node_modules/
+web/.next/
+tests/screenshots/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Build outputs & tool caches
+.next/
+dist/
+build/
+.dart_tool/
+.gradle/
+**/build/
+**/.dart_tool/
+**/.gradle/
+
+# Environment variables, certificates & signing keys (keep safe templates)
+.env.*
+!.env.example
+!patient_app/android/key.properties.example
+*.pem
+*.key
+*.pfx
+*.p12
+key.properties
+google-services.json
+GoogleService-Info.plist
+
+# Database runtime data, backups & PITR archives
+wal_archive/
+backups/
+pitr_base/
+*.sqlite
+*.sqlite3
+*.dump
+
+# Terraform sensitive files
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+# Logs, test coverage & QA screenshots
+*.log
+coverage/
+screenshots/
+tests/audit_screenshots/

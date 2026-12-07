@@ -1,0 +1,149 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: smart_clinic_os
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-scos_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-scos_owner_change_me}
+      SCOS_APP_PASSWORD: ${POSTGRES_PASSWORD:-scos_dev_password_change_me}
+    # Deliberately NOT published on host ports (private Docker network only)
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres-init/000_create_scos_app.sh:/docker-entrypoint-initdb.d/000_create_scos_app.sh:ro
+      - ./server/sql/migrations/001_full_postgres_schema.sql:/docker-entrypoint-initdb.d/001_full_postgres_schema.sql:ro
+      - ./server/sql/migrations/002_row_level_security_and_roles.sql:/docker-entrypoint-initdb.d/002_row_level_security_and_roles.sql:ro
+      - ./server/sql/migrations/003_performance_indexes_and_pool_tuning.sql:/docker-entrypoint-initdb.d/003_performance_indexes_and_pool_tuning.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-scos_owner} -d smart_clinic_os"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Deliberately NOT published on host ports (private Docker network only)
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "5050:5050"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 5050
+      DEMO_MODE: ${DEMO_MODE:-false}
+      ALLOW_SINGLE_NODE_MEMORY_FALLBACK: "false"
+      FRONTEND_URL: http://localhost:3050
+      ALLOWED_ORIGINS: http://localhost:3050,http://127.0.0.1:3050
+      DATABASE_URL: postgres://scos_app:${POSTGRES_PASSWORD:-scos_dev_password_change_me}@postgres:5432/smart_clinic_os
+      PG_MIGRATE_URL: postgres://${POSTGRES_ADMIN_USER:-scos_owner}:${POSTGRES_ADMIN_PASSWORD:-scos_owner_change_me}@postgres:5432/smart_clinic_os
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-prod_change_me_min_32_chars_access}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-prod_change_me_min_32_chars_refresh}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-whsec_prod_change_me_min_32_chars_secret}
+    volumes:
+      - api_data:/app/data
+      - api_storage:/app/storage
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5050/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:5050/api/v1
+        NEXT_PUBLIC_SOCKET_URL: http://localhost:5050
+        NEXT_PUBLIC_DEMO_MODE: ${NEXT_PUBLIC_DEMO_MODE:-false}
+    restart: unless-stopped
+    ports:
+      - "3050:3050"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3050/"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      api:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/api/v1/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      api:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.2.2
+    restart: unless-stopped
+    ports:
+      - "3090:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change_me_grafana_2026}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      prometheus:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redis_data:
+  api_data:
+  api_storage:
+  grafana_data:

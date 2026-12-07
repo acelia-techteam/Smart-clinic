@@ -1,0 +1,36 @@
+{
+  "title": "Smart Clinic OS — Production API, Queue & Postgres Monitoring",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total HTTP Requests",
+      "targets": [{ "expr": "scos_http_requests_total", "refId": "A" }],
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Socket.IO Connections",
+      "targets": [{ "expr": "scos_active_socket_connections", "refId": "A" }],
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "API Heap Memory (Bytes)",
+      "targets": [{ "expr": "scos_process_memory_bytes", "refId": "A" }],
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Process Uptime (Seconds)",
+      "targets": [{ "expr": "scos_process_uptime_seconds", "refId": "A" }],
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 }
+    }
+  ]
+}

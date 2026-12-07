@@ -1,0 +1,135 @@
+:root,
+[data-theme='light'] {
+  /* Master Emerald & Mint Brand Palette */
+  --color-primary: #00875F;
+  --color-primary-dark: #006B4E;
+  --color-primary-hover: #007351;
+  --color-mint-soft: #BCEEDB;
+  --color-mint-tint: #E6F5ED;
+  --color-teal-border: #B5DFCE;
+
+  /* Surfaces & Canvas */
+  --color-bg: #F5F9F7;
+  --color-surface: #FFFFFF;
+  --color-surface-elevated: #FFFFFF;
+  --color-surface-subtle: #EDF5F1;
+
+  /* Typography */
+  --color-text-primary: #101820;
+  --color-text-secondary: #64748B;
+  --color-text-muted: #475569;
+  --color-text-inverted: #FFFFFF;
+
+  /* Borders */
+  --color-border: #E4ECE8;
+  --color-border-strong: #CBDAD2;
+
+  /* Semantic Statuses (No dominant purple/blue/orange branding) */
+  --color-success: #16A34A;
+  --color-success-bg: #E6F5ED;
+  --color-success-text: #006B4E;
+
+  --color-warning: #D97706;
+  --color-warning-bg: #FEF3C7;
+  --color-warning-text: #92400E;
+
+  --color-error: #DC2626;
+  --color-error-bg: #FEE2E2;
+  --color-error-text: #991B1B;
+
+  --color-info: #00875F;
+  --color-info-bg: #E6F5ED;
+  --color-info-text: #006B4E;
+
+  /* Fonts */
+  --font-sans: 'Plus Jakarta Sans', 'Manrope', 'Noto Sans', 'Noto Sans Devanagari', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-display: 'Manrope', 'Plus Jakarta Sans', 'Noto Sans Devanagari', sans-serif;
+
+  /* Typography Scale */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 1.875rem;
+
+  /* Spacing Scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 9999px;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 6px 16px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 14px 32px rgba(15, 23, 42, 0.12);
+
+  /* Motion */
+  --duration-fast: 150ms;
+  --duration-normal: 220ms;
+  --duration-slow: 280ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Shell Dimensions */
+  --sidebar-width: 260px;
+  --sidebar-collapsed-width: 76px;
+  --header-height: 64px;
+}
+
+[data-theme='dark'] {
+  --color-primary: #00A876;
+  --color-primary-dark: #00875F;
+  --color-primary-hover: #10B981;
+  --color-mint-soft: rgba(0, 135, 95, 0.22);
+  --color-mint-tint: rgba(0, 135, 95, 0.12);
+  --color-teal-border: rgba(188, 238, 219, 0.3);
+
+  --color-bg: #0B1411;
+  --color-surface: #12201B;
+  --color-surface-elevated: #172822;
+  --color-surface-subtle: #101B17;
+
+  --color-text-primary: #F5F9F7;
+  --color-text-secondary: #94A8A0;
+  --color-text-muted: #CBDAD2;
+  --color-text-inverted: #101820;
+
+  --color-border: #22382F;
+  --color-border-strong: #2F4B3F;
+
+  --color-success: #22C55E;
+  --color-success-bg: rgba(34, 197, 94, 0.16);
+  --color-success-text: #BCEEDB;
+
+  --color-warning: #F59E0B;
+  --color-warning-bg: rgba(245, 158, 11, 0.16);
+  --color-warning-text: #FCD34D;
+
+  --color-error: #EF4444;
+  --color-error-bg: rgba(239, 68, 68, 0.18);
+  --color-error-text: #FCA5A5;
+
+  --color-info: #00A876;
+  --color-info-bg: rgba(0, 135, 95, 0.22);
+  --color-info-text: #BCEEDB;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 20px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.55);
+}

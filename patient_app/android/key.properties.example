@@ -1,0 +1,5 @@
+# Copy to android/key.properties ONLY on CI/local release workstation (never commit real key.properties or .jks)
+storePassword=CHANGE_ME_KEYSTORE_PASSWORD
+keyPassword=CHANGE_ME_KEY_PASSWORD
+keyAlias=smartclinicos-release
+storeFile=/secure/path/to/smartclinicos-upload-key.jks

@@ -1,0 +1,118 @@
+name: Smart Clinic OS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend-postgres-and-security:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: smartclinicos_ci
+          POSTGRES_USER: scos_owner
+          POSTGRES_PASSWORD: ScosOwnerCi2026!
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.23.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: |
+            server/pnpm-lock.yaml
+            tests/pnpm-lock.yaml
+            web/pnpm-lock.yaml
+
+      - name: Initialize Non-Owner RLS App Role in CI PostgreSQL
+        env:
+          PGPASSWORD: ScosOwnerCi2026!
+        run: |
+          psql -h 127.0.0.1 -U scos_owner -d smartclinicos_ci -c "CREATE ROLE scos_app LOGIN PASSWORD 'ScosAppCi2026!' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;"
+
+      - name: Install Server & Test Dependencies
+        run: |
+          pnpm --dir server install --frozen-lockfile
+          pnpm --dir tests install --frozen-lockfile
+
+      - name: Run Supply-Chain Vulnerability Audit (Server)
+        working-directory: server
+        run: pnpm audit --audit-level=high
+
+      - name: Apply PostgreSQL 18 Migrations (001-004) & Seed
+        working-directory: server
+        env:
+          DEMO_MODE: 'true'
+          DATABASE_URL: postgres://scos_app:ScosAppCi2026!@127.0.0.1:5432/smartclinicos_ci
+          PG_MIGRATE_URL: postgres://scos_owner:ScosOwnerCi2026!@127.0.0.1:5432/smartclinicos_ci
+        run: node src/db/migrate.js
+
+      - name: Run PG 18 Unit, RLS, Phase 1-11 Regression, Security, E2E & SAST/AI Suites
+        env:
+          DEMO_MODE: 'true'
+          DATABASE_URL: postgres://scos_app:ScosAppCi2026!@127.0.0.1:5432/smartclinicos_ci
+          PG_MIGRATE_URL: postgres://scos_owner:ScosOwnerCi2026!@127.0.0.1:5432/smartclinicos_ci
+          REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          pnpm --dir server test
+          node --test tests/phase1_to_4_regression.test.mjs
+          node --test tests/phase6_to_11_regression.test.mjs
+          node --test tests/pg_rls_and_integrations.test.mjs
+          node --test tests/security_test.mjs
+          node --test tests/e2e_40_step_journey.test.mjs
+          node tests/static_security_and_ai_audit.mjs
+
+      - name: Run Concurrency & Load Smoke Verification
+        env:
+          DEMO_MODE: 'true'
+          DATABASE_URL: postgres://scos_app:ScosAppCi2026!@127.0.0.1:5432/smartclinicos_ci
+          PG_MIGRATE_URL: postgres://scos_owner:ScosOwnerCi2026!@127.0.0.1:5432/smartclinicos_ci
+          REDIS_URL: redis://127.0.0.1:6379
+        run: node tests/load_test.mjs
+
+  web-build:
+    runs-on: ubuntu-latest
+    needs: backend-postgres-and-security
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.23.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install & Audit Web Dependencies
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm audit --audit-level=high
+      - name: Build Next.js Production Bundle
+        working-directory: web
+        env:
+          NEXT_PUBLIC_API_URL: http://127.0.0.1:5050/api/v1
+          NEXT_PUBLIC_SOCKET_URL: http://127.0.0.1:5050
+          NEXT_PUBLIC_DEMO_MODE: 'false'
+        run: pnpm run build

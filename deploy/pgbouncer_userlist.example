@@ -1,0 +1,3 @@
+; PgBouncer Auth File Template — Populate real SCRAM-SHA-256 verifiers from PostgreSQL pg_authid.rolpassword
+; NEVER commit production database credentials or verifiers into version control.
+"scos_app" "<REPLACE_WITH_SCRAM_SHA_256_HASH_FROM_PG_AUTHID>"
