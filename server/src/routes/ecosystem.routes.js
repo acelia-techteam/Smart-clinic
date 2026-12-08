@@ -68,6 +68,7 @@ router.post('/ai/lab-report/:id/verify', authenticate(), requireTenant('consulta
 });
 
 // --- TELECONSULTATION (WEBRTC SIGNALING & WAITING ROOM) ---
+const DESK_ROLES = ['RECEPTIONIST', 'BRANCH_ADMIN'];
 router.get('/teleconsultation/rooms', authenticate(), async (req, res) => {
   return withSystemRlsBypass(async () => {
     const db = getDb();
@@ -86,9 +87,14 @@ router.get('/teleconsultation/rooms', authenticate(), async (req, res) => {
     } else if (req.user.role === 'DOCTOR') {
       sql += ' WHERE d.user_id = ?';
       params.push(req.user.id);
+    } else if (req.user.role !== 'SUPER_ADMIN') {
+      sql += " WHERE tr.clinic_id IN (SELECT clinic_id FROM clinic_memberships WHERE user_id = ? AND status = 'ACTIVE')";
+      params.push(req.user.id);
     }
     sql += ' ORDER BY tr.created_at DESC';
-    return ok(res, await db.prepare(sql).all(...params));
+    const isDesk = DESK_ROLES.includes(req.user.role);
+    const rows = await db.prepare(sql).all(...params);
+    return ok(res, rows.map(({ doctor_token, patient_token, chief_complaint, ...rest }) => (isDesk ? rest : { ...rest, chief_complaint })));
   });
 });
 
@@ -145,6 +151,11 @@ router.post('/teleconsultation/rooms/:roomCode/join', authenticate(), async (req
 
     const isDoc = req.user.role === 'DOCTOR' || req.user.role === 'CLINIC_OWNER' || req.user.role === 'SUPER_ADMIN';
     const { doctor_token, patient_token, ...safeRoom } = room;
+    if (DESK_ROLES.includes(req.user.role)) {
+      delete safeRoom.allergies;
+      delete safeRoom.chronic_conditions;
+      delete safeRoom.chief_complaint;
+    }
     return ok(res, {
       ...safeRoom,
       participant_role: isDoc ? 'DOCTOR' : 'PATIENT',
@@ -203,7 +214,7 @@ router.post('/abdm/consents', authenticate(), async (req, res) => {
     if (!pat) return fail(res, 404, 'PATIENT_NOT_FOUND', 'Patient not found');
     const useClinicId = clinic_id || pat.clinic_id || 'cln_careplus';
     const isOwnerPat = pat.user_id === req.user.id || (req.user.phone_number && pat.phone_number === req.user.phone_number);
-    const isStaff = req.user.role === 'SUPER_ADMIN' || await isClinicMember(db, req.user.id, useClinicId);
+    const isStaff = req.user.role === 'SUPER_ADMIN' || (pat.clinic_id === useClinicId && await isClinicMember(db, req.user.id, useClinicId));
     if (!isOwnerPat && !isStaff) return fail(res, 403, 'FORBIDDEN', 'Not authorized to manage ABDM consent for this patient');
 
     const id = uuid();
@@ -431,8 +442,8 @@ router.post('/pharmacy-integration/orders', authenticate(), async (req, res) => 
     const db = getDb();
     const useClinic = clinic_id || 'cln_careplus';
     const usePat = patient_id || req.user.id;
-    const isStaff = req.user.role === 'SUPER_ADMIN' || await isClinicMember(db, req.user.id, useClinic);
-    const pat = await db.prepare('SELECT user_id, phone_number FROM patients WHERE id = ?').get(usePat);
+    const pat = await db.prepare('SELECT user_id, phone_number, clinic_id FROM patients WHERE id = ?').get(usePat);
+    const isStaff = req.user.role === 'SUPER_ADMIN' || (pat?.clinic_id === useClinic && await isClinicMember(db, req.user.id, useClinic));
     const isOwner = usePat === req.user.id || (pat && (pat.user_id === req.user.id || (req.user.phone_number && pat.phone_number === req.user.phone_number)));
     if (!isStaff && !isOwner) return fail(res, 403, 'FORBIDDEN', 'Not authorized to place pharmacy order for this patient');
 
@@ -473,11 +484,16 @@ router.post('/webhooks/razorpay', async (req, res) => {
       await db.prepare("UPDATE subscription_payments SET status = 'FAILED' WHERE razorpay_order_id = ?").run(notes.order_id);
     } else if (eventType === 'refund.processed' && entity.id) {
       await db.prepare("UPDATE subscription_payments SET status = 'REFUNDED' WHERE razorpay_payment_id = ?").run(entity.id);
-    } else if (notes.clinic_id && notes.order_id) {
+    } else if (['payment.captured', 'order.paid'].includes(eventType) && notes.clinic_id && notes.order_id) {
       try {
-        await verifyAndActivateSubscription({ clinicId: notes.clinic_id, orderId: notes.order_id, paymentId: entity.id });
-      } catch (_) {
-        // handled gracefully
+        // The webhook HMAC was checked above; it replaces the browser checkout signature.
+        await verifyAndActivateSubscription({ clinicId: notes.clinic_id, orderId: notes.order_id, paymentId: entity.id, webhookVerified: Boolean(sig), paidPaise: entity.amount });
+      } catch (err) {
+        if (!err.status || err.status >= 500) {
+          // Forget the event so Razorpay's retry is processed.
+          await db.prepare('DELETE FROM payment_webhook_events WHERE event_id = ?').run(eventId);
+          throw err;
+        }
       }
     }
     return ok(res, { received: true, event_type: eventType });

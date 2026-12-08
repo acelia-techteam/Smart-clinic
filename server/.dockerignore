@@ -1,0 +1,7 @@
+# Keep local secrets, patient data and host-built modules out of the image.
+node_modules
+.env
+.env.*
+data
+storage
+*.log

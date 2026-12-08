@@ -74,12 +74,19 @@ class _SplashWelcomeScreenState extends State<SplashWelcomeScreen> {
   }
 
   Future<void> _sendOtp() async {
+    if (_registerMode && !_dpdpConsent) {
+      setState(() => _error = 'Please accept the DPDP Act 2023 Privacy Consent before registering.');
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      await widget.api.post('/auth/request-otp', {'phone_number': _phoneCtrl.text.trim()});
+      await widget.api.post('/auth/request-otp', {
+        'phone_number': _phoneCtrl.text.trim(),
+        'purpose': _registerMode ? 'SIGNUP' : 'LOGIN',
+      });
       if (!mounted) return;
       setState(() => _otpSent = true);
     } catch (e) {
@@ -129,6 +136,7 @@ class _SplashWelcomeScreenState extends State<SplashWelcomeScreen> {
         'password': _passwordCtrl.text,
         'role': 'PATIENT',
         'dpdp_consent': _dpdpConsent,
+        'otp_code': _otpCtrl.text.trim(),
       });
       await widget.api.saveTokens(
         accessToken: data['access_token'],
@@ -165,6 +173,8 @@ class _SplashWelcomeScreenState extends State<SplashWelcomeScreen> {
                 selected: {_registerMode},
                 onSelectionChanged: (s) => setState(() {
                   _registerMode = s.first;
+                  _otpSent = false;
+                  _otpCtrl.text = ApiClient.isDemoMode ? '123456' : '';
                   _error = null;
                 }),
               ),
@@ -184,7 +194,7 @@ class _SplashWelcomeScreenState extends State<SplashWelcomeScreen> {
                   title: const Text('I consent to medical record processing under DPDP Act 2023', style: TextStyle(fontSize: 13)),
                 ),
               ],
-              if (!_registerMode && _otpSent) ...[
+              if (_otpSent) ...[
                 const SizedBox(height: 12),
                 TextField(
                   controller: _otpCtrl,
@@ -203,13 +213,13 @@ class _SplashWelcomeScreenState extends State<SplashWelcomeScreen> {
               ElevatedButton(
                 onPressed: _loading
                     ? null
-                    : (_registerMode ? _registerPatient : (_otpSent ? _verifyOtp : _sendOtp)),
+                    : (_otpSent ? (_registerMode ? _registerPatient : _verifyOtp) : _sendOtp),
                 child: Text(
                   _loading
                       ? 'Please wait...'
-                      : (_registerMode
-                          ? 'Register & Continue'
-                          : (_otpSent ? 'Verify & Sign In' : 'Request 6-Digit OTP')),
+                      : (_otpSent
+                          ? (_registerMode ? 'Verify & Register' : 'Verify & Sign In')
+                          : (_registerMode ? 'Register & Continue' : 'Request 6-Digit OTP')),
                 ),
               ),
             ],

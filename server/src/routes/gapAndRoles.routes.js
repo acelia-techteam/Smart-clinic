@@ -269,6 +269,9 @@ router.post('/patient/qr-checkin', authenticate(), async (req, res) => {
       if (!appt) return fail(res, 404, 'APPOINTMENT_NOT_FOUND', 'Appointment not found');
       const isOwner = req.user.role === 'SUPER_ADMIN' || appt.pat_user_id === req.user.id || appt.pat_phone === req.user.phone_number;
       if (!isOwner) return fail(res, 403, 'FORBIDDEN', 'You can only check into your own appointments');
+      if (!['CONFIRMED', 'BOOKED', 'CHECKED_IN'].includes(appt.status)) {
+        return fail(res, 400, 'INVALID_APPOINTMENT_STATE', `Cannot check in a ${appt.status} appointment`);
+      }
     } else {
       appt = await db.prepare("SELECT a.* FROM appointments a JOIN patients p ON p.id = a.patient_id WHERE (p.user_id = ? OR p.phone_number = ?) AND a.clinic_id = ? AND a.status IN ('CONFIRMED','BOOKED','CHECKED_IN') ORDER BY a.created_at DESC LIMIT 1")
         .get(req.user.id, req.user.phone_number, clinic_id || 'cln_careplus');
@@ -474,25 +477,50 @@ router.post('/clinic/queue/process-grace-period', authenticate(), requireTenant(
 });
 
 // --- 7. SHORT-LIVED SIGNED FILE DOWNLOAD URLS ---
+const SIGNABLE_TABLES = { MEDICAL_DOCUMENT: 'medical_documents', PRESCRIPTION: 'prescriptions' };
+
+// The patient who owns the record, or clinic staff of that clinic who may read clinical data.
+async function canReadClinicalRecord(db, user, record) {
+  if (user.role === 'SUPER_ADMIN') return true;
+  const pat = await db.prepare('SELECT user_id, phone_number FROM patients WHERE id = ?').get(record.patient_id);
+  if (pat && (pat.user_id === user.id || (user.phone_number && pat.phone_number === user.phone_number))) return true;
+  const staff = await db.prepare(`
+    SELECT cm.id FROM clinic_memberships cm
+    JOIN role_permissions rp ON rp.role_id = cm.role_id
+    JOIN permissions pm ON pm.id = rp.permission_id
+    WHERE cm.user_id = ? AND cm.clinic_id = ? AND cm.status = 'ACTIVE' AND pm.code = 'consultation.view'
+    LIMIT 1
+  `).get(user.id, record.clinic_id);
+  return Boolean(staff);
+}
+
 router.post('/files/sign', authenticate(), async (req, res) => {
-  const { resource_type, resource_id, object_key, ttl_seconds } = req.body || {};
+  const { resource_type, resource_id, ttl_seconds } = req.body || {};
   if (!resource_type || !resource_id) return fail(res, 400, 'VALIDATION_ERROR', 'resource_type and resource_id required');
+  const table = Object.hasOwn(SIGNABLE_TABLES, resource_type) ? SIGNABLE_TABLES[resource_type] : null;
+  if (!table) return fail(res, 400, 'VALIDATION_ERROR', 'Unsupported resource_type');
   const ttl = Math.min(900, Math.max(60, Number(ttl_seconds || 900)));
 
-  if (isCloudObjectStorageConfigured()) {
-    const s3 = createS3PresignedUrl({
-      objectKey: object_key || `records/${String(resource_type).toLowerCase()}/${resource_id}`,
-      ttlSeconds: ttl,
-    });
-    if (s3) return ok(res, s3);
-  }
+  return withSystemRlsBypass(async () => {
+    const db = getDb();
+    const record = await db.prepare(`SELECT id, clinic_id, patient_id FROM ${table} WHERE id = ?`).get(resource_id);
+    if (!record) return fail(res, 404, 'RESOURCE_NOT_FOUND', 'Record not found');
+    if (!(await canReadClinicalRecord(db, req.user, record))) {
+      return fail(res, 403, 'FORBIDDEN', 'Not authorized to download this record');
+    }
 
-  const db = getDb();
-  const token = crypto.randomBytes(24).toString('hex');
-  const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
-  await db.prepare('INSERT INTO signed_download_tokens (token, resource_type, resource_id, clinic_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(token, resource_type, resource_id, req.headers['x-clinic-id'] || null, expiresAt, nowIso());
-  return ok(res, { storage_mode: 'LOCAL_ENCRYPTED_VAULT_FALLBACK', signed_url: `/api/v1/files/signed/${token}`, expires_in_seconds: ttl });
+    if (isCloudObjectStorageConfigured()) {
+      // The object key is derived here; a caller-supplied key would expose any object in the bucket.
+      const s3 = createS3PresignedUrl({ objectKey: `records/${resource_type.toLowerCase()}/${record.id}`, ttlSeconds: ttl });
+      if (s3) return ok(res, s3);
+    }
+
+    const token = crypto.randomBytes(24).toString('hex');
+    const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+    await db.prepare('INSERT INTO signed_download_tokens (token, resource_type, resource_id, clinic_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(token, resource_type, record.id, record.clinic_id, expiresAt, nowIso());
+    return ok(res, { storage_mode: 'LOCAL_ENCRYPTED_VAULT_FALLBACK', signed_url: `/api/v1/files/signed/${token}`, expires_in_seconds: ttl });
+  });
 });
 
 router.get('/files/signed/:token', async (req, res) => {

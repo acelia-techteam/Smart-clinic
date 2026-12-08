@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const WEB_URL = process.env.WEB_URL || 'http://127.0.0.1:3050';
@@ -38,7 +41,7 @@ async function getLoginSession(identifier) {
 
 async function runAudit() {
   const browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
-  const screenshotsDir = path.resolve('d:/clinicO/tests/audit_screenshots');
+  const screenshotsDir = path.join(ROOT, 'tests/audit_screenshots');
   fs.mkdirSync(screenshotsDir, { recursive: true });
 
   const results = {

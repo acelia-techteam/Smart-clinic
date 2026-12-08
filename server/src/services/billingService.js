@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const env = require('../config/env');
-const { getDb, withTransaction, withSystemRlsBypass, uuid, nowIso } = require('../db/database');
+const { getDb, withTransaction, withSystemRlsBypass, uuid, nowIso, countRowsAcrossTenants } = require('../db/database');
 const { generateInvoicePdf } = require('./ehrService');
 
 async function getClinicSubscriptionAndUsage(clinicId) {
@@ -42,6 +42,10 @@ async function checkPlanEntitlement(clinicId, { resource = null, feature = null 
   }
   if (info.subscription.status === 'TRIALING' && info.subscription.current_period_end && String(info.subscription.current_period_end) < new Date().toISOString()) {
     return { allowed: false, code: 'TRIAL_EXPIRED', message: 'Free trial period has expired. EHR remains read-only; upgrade plan to resume OPD actions.' };
+  }
+  const { cancel_at_period_end: cancelling, current_period_end: periodEnd } = info.subscription;
+  if (cancelling && periodEnd && new Date(periodEnd) < new Date()) {
+    return { allowed: false, code: 'SUBSCRIPTION_INACTIVE', message: 'Subscription ended after cancellation. Renew the plan to resume OPD actions.' };
   }
   if (resource && info.usage[resource]) {
     const { used, limit } = info.usage[resource];
@@ -94,7 +98,7 @@ async function createRazorpaySubscriptionOrder(clinicId, planId, billingInterval
   };
 }
 
-async function verifyAndActivateSubscription({ clinicId, orderId, paymentId, signature, actorUserId = null }) {
+async function verifyAndActivateSubscription({ clinicId, orderId, paymentId, signature, actorUserId = null, webhookVerified = false, paidPaise }) {
   return withTransaction(async (db) => {
     const sp = await db.prepare('SELECT * FROM subscription_payments WHERE razorpay_order_id = ? AND clinic_id = ?').get(orderId, clinicId);
     if (!sp) throw Object.assign(new Error('Subscription order not found'), { status: 404 });
@@ -106,8 +110,13 @@ async function verifyAndActivateSubscription({ clinicId, orderId, paymentId, sig
       return { idempotent: true, subscription: existingSub, invoice: existingInv };
     }
 
+    // Webhook notes are set at checkout by the payer, so the captured amount must cover this order.
+    if (webhookVerified && !env.IS_DEMO_ENV && !(Number(paidPaise) >= Math.round(Number(sp.total_amount_inr) * 100))) {
+      throw Object.assign(new Error('Captured amount does not cover the subscription order'), { status: 400 });
+    }
+
     if (!signature) {
-      if (!env.IS_DEMO_ENV) {
+      if (!env.IS_DEMO_ENV && !webhookVerified) {
         throw Object.assign(new Error('Razorpay payment signature is required in production'), { status: 400 });
       }
     } else if (!(env.IS_DEMO_ENV && signature.startsWith('demo_sig_'))) {
@@ -155,7 +164,7 @@ async function verifyAndActivateSubscription({ clinicId, orderId, paymentId, sig
     if (!existingInv) {
       invoiceId = uuid();
       const ym = now.slice(0, 7).replace('-', '');
-      const count = (await db.prepare('SELECT COUNT(*) as c FROM subscription_invoices').get()).c + 1;
+      const count = (await countRowsAcrossTenants(db, 'subscription_invoices')) + 1;
       const invNo = `INV-${ym}-${String(count).padStart(4, '0')}`;
       await db.prepare(`
         INSERT INTO subscription_invoices (id, clinic_id, payment_id, invoice_number, base_amount, cgst_amount, sgst_amount, igst_amount, total_amount, place_of_supply, issued_at)

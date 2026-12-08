@@ -5,10 +5,13 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { io as ioClient } from 'socket.io-client';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
 
-const SEC_DB_PATH = path.resolve('d:/clinicO/server/data/security_test.db');
+const SEC_DB_PATH = path.join(ROOT, 'server/data/security_test.db');
 process.env.DB_PATH = SEC_DB_PATH;
 delete process.env.DISABLE_RATE_LIMIT; // Enforce real rate limiting!
 if (!process.env.DATABASE_URL && fs.existsSync(SEC_DB_PATH)) fs.unlinkSync(SEC_DB_PATH);
@@ -159,7 +162,7 @@ test('Security Suite: AuthN, RBAC, Cross-Tenant, SQLi, Malware, HMAC Webhook, We
   let prodBootThrew = false;
   try {
     execFileSync(process.execPath, ['-e', "require('./server/src/config/env')"], {
-      cwd: 'd:/clinicO',
+      cwd: ROOT,
       env: { ...process.env, NODE_ENV: 'production', DEMO_MODE: 'false', JWT_SECRET: 'weak', JWT_REFRESH_SECRET: 'weak' },
       stdio: 'pipe',
     });

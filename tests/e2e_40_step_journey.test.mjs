@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
 
 // Use isolated E2E test DB with rate limiting disabled cleanly via documented test flag
-const E2E_DB_PATH = path.resolve('d:/clinicO/server/data/e2e_40step_test.db');
+const E2E_DB_PATH = path.join(ROOT, 'server/data/e2e_40step_test.db');
 process.env.DB_PATH = E2E_DB_PATH;
 process.env.DISABLE_RATE_LIMIT = 'true';
 if (!process.env.DATABASE_URL && fs.existsSync(E2E_DB_PATH)) fs.unlinkSync(E2E_DB_PATH);
@@ -82,8 +85,10 @@ test('40-Step Smart Clinic OS End-to-End Business & Security Verification Journe
   // Step 4-7: Register Clinic Owner -> verify upload validation -> Super Admin approves onboarding
   const regEmail = `e2eowner_${Date.now()}@clinicos.in`;
   const regPhone = `99${String(Date.now()).slice(-8)}`;
+  await req('POST', '/auth/request-otp', { body: { phone_number: regPhone, purpose: 'SIGNUP' } });
   const reg = await req('POST', '/auth/register', {
     body: {
+      otp_code: '123456',
       full_name: 'Dr. E2E Founder',
       email: regEmail,
       phone_number: regPhone,
@@ -242,10 +247,12 @@ test('40-Step Smart Clinic OS End-to-End Business & Security Verification Journe
   });
   assert.equal(graceRes.status, 200);
 
+  const ownDoc = await req('POST', '/patient/documents', { token: patToken, body: { title: 'E2E lab report' } });
+  assert.equal(ownDoc.status, 201);
   const signFile = await req('POST', '/files/sign', {
     token: patToken,
     clinicId,
-    body: { resource_type: 'PRESCRIPTION', resource_id: 'rx_demo', ttl_seconds: 120 },
+    body: { resource_type: 'MEDICAL_DOCUMENT', resource_id: ownDoc.json.data.id, ttl_seconds: 120 },
   });
   assert.equal(signFile.status, 200);
   const signedPath = signFile.json.data.signed_url.replace('/api/v1', '');

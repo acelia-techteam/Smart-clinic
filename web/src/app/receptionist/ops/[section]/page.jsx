@@ -85,7 +85,7 @@ export default function ReceptionistOpsSectionPage() {
                     render: (r) => (
                       <div className="rowWrap">
                         {r.status === 'CONFIRMED' && (
-                          <Button size="sm" variant="secondary" onClick={async () => { await api.post(`/clinic/appointments/${r.id}/check-in`, {}); notify('Checked in', 'success'); load(); }}>
+                          <Button size="sm" variant="secondary" onClick={async () => { try { await api.post(`/clinic/appointments/${r.id}/check-in`, {}); notify('Checked in', 'success'); } catch (e) { notify(e.message, 'error'); } load(); }}>
                             Check In
                           </Button>
                         )}
@@ -101,8 +101,8 @@ export default function ReceptionistOpsSectionPage() {
                             Reschedule
                           </Button>
                         )}
-                        {!['COMPLETED', 'CANCELLED'].includes(r.status) && (
-                          <Button size="sm" variant="outline" onClick={async () => { await api.post(`/clinic/appointments/${r.id}/cancel`, { reason: 'Cancelled by patient request' }); notify('Cancelled', 'info'); load(); }}>
+                        {!['COMPLETED', 'CANCELLED', 'NO_SHOW', 'IN_CONSULTATION'].includes(r.status) && (
+                          <Button size="sm" variant="outline" onClick={async () => { try { await api.post(`/clinic/appointments/${r.id}/cancel`, { reason: 'Cancelled by patient request' }); notify('Cancelled', 'info'); } catch (e) { notify(e.message, 'error'); } load(); }}>
                             Cancel
                           </Button>
                         )}

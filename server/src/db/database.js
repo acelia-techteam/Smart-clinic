@@ -186,6 +186,19 @@ function getDb() {
   return createSqliteAsyncHandle();
 }
 
+// For serial numbers held in a platform-wide UNIQUE column: row-level security would otherwise
+// count only the current clinic's rows. Call inside withTransaction; the lock serialises callers.
+async function countRowsAcrossTenants(tx, table) {
+  const countSql = `SELECT COUNT(*) as c FROM ${table}`;
+  if (!isPostgresEngine()) return Number((await tx.prepare(countSql).get()).c);
+  await tx.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(table);
+  const previous = (await tx.prepare("SELECT current_setting('app.bypass_rls', true) as v").get()).v;
+  await tx.prepare("SELECT set_config('app.bypass_rls', 'true', true)").get();
+  const { c } = await tx.prepare(countSql).get();
+  await tx.prepare("SELECT set_config('app.bypass_rls', ?, true)").get(previous || 'false');
+  return Number(c);
+}
+
 function uuid() {
   return crypto.randomUUID();
 }
@@ -1405,6 +1418,7 @@ module.exports = {
   withTransaction,
   uuid,
   generateSchid,
+  countRowsAcrossTenants,
   nowIso,
   todayDateStr,
 };

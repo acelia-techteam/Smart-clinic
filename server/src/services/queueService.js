@@ -207,10 +207,10 @@ async function broadcastQueueUpdate(clinicId, doctorId, eventName = 'queue.posit
   }
 }
 
-async function transitionQueueEntry({ entryId, toStatus, actor, reason = '', roleCheck = null }) {
+async function transitionQueueEntry({ entryId, toStatus, actor, clinicId, reason = '', roleCheck = null }) {
   return withTransaction(async (db) => {
     const entry = await db.prepare('SELECT * FROM queue_entries WHERE id = ?').get(entryId);
-    if (!entry) {
+    if (!entry || (clinicId && entry.clinic_id !== clinicId)) {
       const err = new Error('Queue entry not found');
       err.status = 404;
       throw err;

@@ -30,9 +30,9 @@ async function runRealPitrVerification() {
   const user = decodeURIComponent(u.username || 'scos_owner');
   const dbName = 'smartclinicos_test';
 
-  const baseBackupDir = path.resolve('d:/clinicO/server/data/backups/pitr_base');
-  const pitrDataDir = path.resolve('d:/clinicO/.pgdata_pitr_verify');
-  const walArchiveDir = path.resolve('d:/clinicO/.pgdata/wal_archive');
+  const baseBackupDir = path.resolve(__dirname, '../../..', 'server/data/backups/pitr_base');
+  const pitrDataDir = path.resolve(__dirname, '../../..', '.pgdata_pitr_verify');
+  const walArchiveDir = path.resolve(__dirname, '../../..', '.pgdata/wal_archive');
 
   fs.rmSync(baseBackupDir, { recursive: true, force: true });
   fs.rmSync(pitrDataDir, { recursive: true, force: true });

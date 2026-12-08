@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
 
-const TEST_DB_PATH = path.resolve('d:/clinicO/server/data/phase6_to_11_regression.db');
+const TEST_DB_PATH = path.join(ROOT, 'server/data/phase6_to_11_regression.db');
 process.env.DB_PATH = TEST_DB_PATH;
 process.env.DISABLE_RATE_LIMIT = 'true';
 if (!process.env.DATABASE_URL && fs.existsSync(TEST_DB_PATH)) {
@@ -280,10 +283,10 @@ test('Phase 10-11: Teleconsult/ABDM/FHIR/Pharmacy Security, Metrics, OpenAPI & R
   assert.ok(spec.json.paths['/pharmacy-integration/stock-check']);
   assert.ok(spec.json.paths['/abdm/consents']);
 
-  const restoreSh = fs.readFileSync('d:/clinicO/deploy/restore.sh', 'utf8');
+  const restoreSh = fs.readFileSync(path.join(ROOT, 'deploy/restore.sh'), 'utf8');
   assert.match(restoreSh, /--no-owner --no-privileges/);
   assert.match(restoreSh, /sha256sum/);
-  const nginxConf = fs.readFileSync('d:/clinicO/deploy/nginx.conf', 'utf8');
+  const nginxConf = fs.readFileSync(path.join(ROOT, 'deploy/nginx.conf'), 'utf8');
   assert.match(nginxConf, /proxy_read_timeout 3600s/);
   assert.match(nginxConf, /deny all;/);
 

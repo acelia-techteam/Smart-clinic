@@ -85,8 +85,12 @@ export default function PatientAppointmentsPage() {
                         size="sm"
                         variant="ghost"
                         onClick={async () => {
-                          await api.post(`/patient/appointments/${a.id}/cancel`, { reason: 'Patient cancelled via web app' });
-                          notify('Appointment cancelled', 'info');
+                          try {
+                            await api.post(`/patient/appointments/${a.id}/cancel`, { reason: 'Patient cancelled via web app' });
+                            notify('Appointment cancelled', 'info');
+                          } catch (e) {
+                            notify(e.message, 'error');
+                          }
                           load();
                         }}
                       >

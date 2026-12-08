@@ -5,10 +5,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
 
-const TEST_DB_PATH = path.resolve('d:/clinicO/server/data/pg_rls_integrations_test.db');
+const TEST_DB_PATH = path.join(ROOT, 'server/data/pg_rls_integrations_test.db');
 process.env.DB_PATH = TEST_DB_PATH;
 process.env.DISABLE_RATE_LIMIT = 'true';
 if (!process.env.DATABASE_URL && fs.existsSync(TEST_DB_PATH)) {
@@ -245,7 +248,7 @@ test('2. Dead-Letter Queue Retry/Persistence/Replay, Redis PHI Cache Guard & Dis
   let missingRedisRejected = false;
   try {
     execFileSync(process.execPath, ['-e', "require('./server/src/config/env')"], {
-      cwd: 'd:/clinicO',
+      cwd: ROOT,
       env: {
         ...process.env,
         NODE_ENV: 'production',
@@ -537,8 +540,10 @@ test('5. Checklist Fixes: Lab Timing-Safe Webhook, Zero-AI-Diagnosis Gate, S3 Pr
 
   // 5e. DPDP Portability Export & Transactional Right to Erasure on disposable registered patient
   const uniquePhone = `91${String(Date.now()).slice(-8)}`;
+  await req('POST', '/auth/request-otp', { body: { phone_number: uniquePhone, purpose: 'SIGNUP' } });
   const reg = await req('POST', '/auth/register', {
     body: {
+      otp_code: '123456',
       full_name: 'DPDP Test Patient',
       phone_number: uniquePhone,
       email: `dpdp_${uniquePhone}@test.in`,

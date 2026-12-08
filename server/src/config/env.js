@@ -68,7 +68,6 @@ module.exports = {
   SMTP_FROM: process.env.SMTP_FROM || 'Smart Clinic OS <no-reply@smartclinicos.in>',
   RESEND_API_KEY: process.env.RESEND_API_KEY || '',
   RESEND_FROM: process.env.RESEND_FROM || 'Smart Clinic OS <onboarding@resend.dev>',
-  REQUIRE_SIGNUP_OTP: process.env.REQUIRE_SIGNUP_OTP === 'true',
   FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || '',
   AADHAAR_ESIGN_PROVIDER: process.env.AADHAAR_ESIGN_PROVIDER || '',
   PRODUCTION_REQUIRE_ESIGN: process.env.PRODUCTION_REQUIRE_ESIGN === 'true',

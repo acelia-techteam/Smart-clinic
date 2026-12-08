@@ -12,6 +12,10 @@ const {
 
 const router = createAsyncRouter();
 
+function toPublicProvider({ payout_upi_id, bank_account_masked, rejection_reason, ...publicFields }) {
+  return publicFields;
+}
+
 async function getAuthorizedBooking(db, bookingId, user, mode = 'VIEW') {
   const booking = await db.prepare('SELECT * FROM home_visit_bookings WHERE id = ?').get(bookingId);
   if (!booking) return { error: { status: 404, code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } };
@@ -84,7 +88,7 @@ router.get('/marketplace/providers', async (req, res) => {
     if (cat) { sql += ' AND hs.category_code = ?'; params.push(cat); }
     if (postal) { sql += ' AND hp.postal_codes_json LIKE ?'; params.push(`%${postal}%`); }
     sql += ' GROUP BY hp.id ORDER BY hp.rating_avg DESC';
-    return ok(res, await db.prepare(sql).all(...params));
+    return ok(res, (await db.prepare(sql).all(...params)).map(toPublicProvider));
   });
 });
 
@@ -107,7 +111,7 @@ router.get('/marketplace/providers/:id', async (req, res) => {
       WHERE pr.provider_id = ?
       ORDER BY pr.created_at DESC
     `).all(prv.id);
-    return ok(res, { ...prv, services, availability, reviews });
+    return ok(res, { ...toPublicProvider(prv), services, availability, reviews });
   });
 });
 
@@ -175,7 +179,7 @@ router.post('/marketplace/bookings', authenticate(), async (req, res) => {
   const id = uuid();
   const now = nowIso();
   const count = (await db.prepare('SELECT COUNT(*) as c FROM home_visit_bookings').get()).c + 1;
-  const ref = `HV-${now.slice(0, 7).replace('-', '')}-${String(count).padStart(4, '0')}-${crypto.randomInt(10, 99)}`;
+  const ref = `HV-${now.slice(0, 7).replace('-', '')}-${String(count).padStart(4, '0')}-${crypto.randomBytes(4).toString('hex')}`;
   const arrivalOtp = String(crypto.randomInt(1000, 9999));
 
   await db.prepare(`
@@ -374,6 +378,9 @@ router.post('/marketplace/provider/bookings/:id/status', authenticate(), async (
     const authz = await getAuthorizedBooking(db, req.params.id, req.user, 'PROVIDER');
     if (authz.error) return fail(res, authz.error.status, authz.error.code, authz.error.message);
     const { status, arrival_otp, notes } = req.body || {};
+    if (status === 'COMPLETED') {
+      return fail(res, 400, 'CHECKLIST_REQUIRED', 'Complete the visit with clinical notes and checklist (DEC-004)');
+    }
     const updated = await transitionBookingStatus({
       bookingId: req.params.id,
       toStatus: status,

@@ -62,7 +62,7 @@ function LoginContent() {
       const data = await api.post('/auth/login-password', { identifier, password });
       if (data.mfa_required && data.mfa_challenge_token) {
         setMfaChallengeToken(data.mfa_challenge_token);
-        notify('MFA verification required (Sandbox code: 654321)', 'info');
+        notify(data.sandbox_hint ? `MFA verification required. ${data.sandbox_hint}` : 'Enter the MFA code sent to your mobile or email', 'info');
         return;
       }
       const user = loginWithAuthPayload(data);

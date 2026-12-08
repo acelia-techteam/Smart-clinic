@@ -20,6 +20,17 @@ router.use('/clinic', authenticate());
 router.use('/clinics', authenticate());
 router.use('/clinic-intelligence', authenticate());
 
+// Platform roles (SUPER_ADMIN, FINANCE_ADMIN, SUPPORT_ADMIN) must never be assignable from inside a clinic.
+const CLINIC_STAFF_ROLES = new Set(['CLINIC_OWNER', 'BRANCH_ADMIN', 'DOCTOR', 'RECEPTIONIST']);
+const CLOSED_APPOINTMENT_STATES = ['CANCELLED', 'COMPLETED', 'NO_SHOW', 'IN_CONSULTATION'];
+const isDeskRole = (req) => req.tenantRole === 'RECEPTIONIST' || req.tenantRole === 'BRANCH_ADMIN';
+
+function redactPatientForRole(req, patient) {
+  if (!patient || !isDeskRole(req)) return patient;
+  const { chronic_conditions, allergies, past_medical_history, ...demographicsOnly } = patient;
+  return { ...demographicsOnly, clinical_fields_restricted: true };
+}
+
 // --- DASHBOARDS ---
 router.get('/clinic/dashboard/overview', requireTenant('clinic.view'), async (req, res) => {
   const db = getDb();
@@ -107,7 +118,7 @@ router.get('/clinic/dashboard/receptionist', requireTenant('appointment.view'), 
   });
 });
 
-router.get('/clinic/dashboard/doctor', requireTenant('appointment.view'), async (req, res) => {
+router.get('/clinic/dashboard/doctor', requireTenant('consultation.view'), async (req, res) => {
   const db = getDb();
   let doctor = req.query.doctor_id
     ? await db.prepare('SELECT * FROM doctor_profiles WHERE id = ? AND clinic_id = ?').get(req.query.doctor_id, req.clinicId)
@@ -207,14 +218,18 @@ router.patch('/clinics/:clinicId/branches/:bId', requireTenant('branch.manage'),
       is_active = COALESCE(?, is_active)
     WHERE id = ? AND clinic_id = ?
   `).run(name || null, phone || null, email || null, address || null, city || null, state || null, postal_code || null, operating_status || null, typeof is_active === 'boolean' ? (is_active ? 1 : 0) : null, req.params.bId, req.clinicId);
+  const updated = await db.prepare('SELECT * FROM clinic_branches WHERE id = ? AND clinic_id = ?').get(req.params.bId, req.clinicId);
+  if (!updated) return fail(res, 404, 'BRANCH_NOT_FOUND', 'Branch not found');
   await logAudit({ actor: req.user, clinicId: req.clinicId, action: 'BRANCH_UPDATED', resourceType: 'BRANCH', resourceId: req.params.bId, ip: req.ip });
-  return ok(res, await db.prepare('SELECT * FROM clinic_branches WHERE id = ?').get(req.params.bId));
+  return ok(res, updated);
 });
 
 router.put('/clinics/:clinicId/branches/:bId/schedules', requireTenant('schedule.manage'), async (req, res) => {
   const { schedules } = req.body || {};
   if (!Array.isArray(schedules)) return fail(res, 400, 'VALIDATION_ERROR', 'schedules array required');
   const db = getDb();
+  const branch = await db.prepare('SELECT id FROM clinic_branches WHERE id = ? AND clinic_id = ?').get(req.params.bId, req.clinicId);
+  if (!branch) return fail(res, 404, 'BRANCH_NOT_FOUND', 'Branch not found');
   for (const s of schedules) {
     await db.prepare(`
       INSERT INTO clinic_branch_schedules (id, branch_id, day_of_week, opening_time, closing_time, break_start_time, break_end_time, is_closed)
@@ -398,7 +413,9 @@ router.post('/clinics/:clinicId/members', requireTenant('staff.manage'), async (
   const db = getDb();
   const phone = sanitizePhone(phone_number);
   const now = nowIso();
-  const roleRow = await db.prepare('SELECT * FROM roles WHERE name = ?').get(role_name || 'RECEPTIONIST');
+  const requestedRole = role_name || 'RECEPTIONIST';
+  if (!CLINIC_STAFF_ROLES.has(requestedRole)) return fail(res, 400, 'INVALID_ROLE', 'Invalid staff role');
+  const roleRow = await db.prepare('SELECT * FROM roles WHERE name = ?').get(requestedRole);
   if (!roleRow) return fail(res, 400, 'INVALID_ROLE', 'Invalid staff role');
 
   let user = await db.prepare('SELECT * FROM users WHERE phone_number = ?').get(phone);
@@ -430,7 +447,9 @@ router.patch('/clinics/:clinicId/members/:mId', requireTenant('staff.manage'), a
       custom_permissions_json = COALESCE(?, custom_permissions_json)
     WHERE id = ? AND clinic_id = ?
   `).run(status || null, branch_id || null, custom_permissions ? JSON.stringify(custom_permissions) : null, req.params.mId, req.clinicId);
-  return ok(res, await db.prepare('SELECT * FROM clinic_memberships WHERE id = ?').get(req.params.mId));
+  const member = await db.prepare('SELECT * FROM clinic_memberships WHERE id = ? AND clinic_id = ?').get(req.params.mId, req.clinicId);
+  if (!member) return fail(res, 404, 'MEMBER_NOT_FOUND', 'Staff member not found');
+  return ok(res, member);
 });
 
 // --- PATIENTS (STRICT RECEPTIONIST PHI PROTECTION) ---
@@ -490,7 +509,7 @@ router.patch('/clinic/patients/:id', requireTenant('patient.update'), async (req
       emergency_contact_phone = COALESCE(?, emergency_contact_phone)
     WHERE id = ? AND clinic_id = ?
   `).run(full_name || null, email || null, gender || null, date_of_birth || null, age ?? null, address || null, city || null, emergency_contact_name || null, emergency_contact_phone || null, existing.id, req.clinicId);
-  return ok(res, await db.prepare('SELECT * FROM patients WHERE id = ?').get(existing.id));
+  return ok(res, redactPatientForRole(req, await db.prepare('SELECT * FROM patients WHERE id = ?').get(existing.id)));
 });
 
 router.get('/clinic/patients/:id', requireTenant('patient.view'), async (req, res) => {
@@ -615,6 +634,10 @@ router.get('/clinic/appointments/:id', requireTenant('appointment.view'), async 
   }
   const payment = await db.prepare('SELECT * FROM payment_records WHERE appointment_id = ?').get(appt.id);
   const teleRoom = await db.prepare('SELECT * FROM teleconsultation_rooms WHERE appointment_id = ?').get(appt.id);
+  if (teleRoom) {
+    delete teleRoom.doctor_token;
+    delete teleRoom.patient_token;
+  }
 
   return ok(res, { appointment: appt, notes, prescription: rx, payment, teleconsultation_room: teleRoom });
 });
@@ -629,6 +652,11 @@ router.post('/clinic/appointments', requireTenant('appointment.create'), async (
   const db = getDb();
   const doc = await db.prepare('SELECT * FROM doctor_profiles WHERE id = ? AND clinic_id = ?').get(doctor_id, req.clinicId);
   if (!doc) return fail(res, 404, 'DOCTOR_NOT_FOUND', 'Doctor not found');
+  const pat = await db.prepare('SELECT id FROM patients WHERE id = ? AND clinic_id = ?').get(patient_id, req.clinicId);
+  if (!pat) return fail(res, 404, 'PATIENT_NOT_FOUND', 'Patient not found in active clinic');
+  if (branch_id && !(await db.prepare('SELECT id FROM clinic_branches WHERE id = ? AND clinic_id = ?').get(branch_id, req.clinicId))) {
+    return fail(res, 404, 'BRANCH_NOT_FOUND', 'Branch not found');
+  }
 
   if (appointment_time) {
     const clash = await db.prepare(`
@@ -661,6 +689,12 @@ router.patch('/clinic/appointments/:id', requireTenant('appointment.update'), as
   const db = getDb();
   const appt = await db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
   if (!appt) return fail(res, 404, 'NOT_FOUND', 'Appointment not found');
+  if (CLOSED_APPOINTMENT_STATES.includes(appt.status)) {
+    return fail(res, 400, 'INVALID_APPOINTMENT_STATE', `Cannot reschedule a ${appt.status} appointment`);
+  }
+  if (doctor_id && !(await db.prepare('SELECT id FROM doctor_profiles WHERE id = ? AND clinic_id = ?').get(doctor_id, req.clinicId))) {
+    return fail(res, 404, 'DOCTOR_NOT_FOUND', 'Doctor not found');
+  }
 
   const targetDate = appointment_date || appt.appointment_date;
   const targetTime = appointment_time || appt.appointment_time;
@@ -689,6 +723,9 @@ router.post('/clinic/appointments/:id/check-in', requireTenant('appointment.upda
   const db = getDb();
   const appt = await db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
   if (!appt) return fail(res, 404, 'NOT_FOUND', 'Appointment not found');
+  if (CLOSED_APPOINTMENT_STATES.includes(appt.status)) {
+    return fail(res, 400, 'INVALID_APPOINTMENT_STATE', `Cannot check in a ${appt.status} appointment`);
+  }
   const now = nowIso();
 
   const result = await withTransaction(async (tx) => {
@@ -720,6 +757,10 @@ router.post('/clinic/appointments/:id/cancel', requireTenant('appointment.update
   const db = getDb();
   const appt = await db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
   if (!appt) return fail(res, 404, 'NOT_FOUND', 'Appointment not found');
+
+  if (CLOSED_APPOINTMENT_STATES.includes(appt.status)) {
+    return fail(res, 400, 'INVALID_APPOINTMENT_STATE', `Cannot cancel a ${appt.status} appointment`);
+  }
 
   await db.prepare("UPDATE appointments SET status = 'CANCELLED', cancellation_reason = ? WHERE id = ?").run(reason, appt.id);
   const entry = await db.prepare('SELECT * FROM queue_entries WHERE appointment_id = ?').get(appt.id);
@@ -818,7 +859,7 @@ async function handleWalkIn(req, res) {
 
   await broadcastQueueUpdate(req.clinicId, doctor_id, 'queue.patient_joined', { token_number: result.queue_entry.token_number });
   await logAudit({ actor: req.user, clinicId: req.clinicId, action: 'WALK_IN_REGISTERED', resourceType: 'QUEUE_ENTRY', resourceId: result.queue_entry.id, ip: req.ip });
-  return ok(res, result, undefined, 201);
+  return ok(res, { ...result, patient: redactPatientForRole(req, result.patient) }, undefined, 201);
 }
 
 router.post('/clinic/queue/walk-in', requireTenant('appointment.create'), handleWalkIn);
@@ -848,7 +889,7 @@ router.get('/clinic/queue/live', requireTenant('appointment.view'), async (req, 
   const intel = await computeSessionIntelligence(db, session.id);
 
   if (req.tenantRole === 'RECEPTIONIST' || req.tenantRole === 'BRANCH_ADMIN') {
-    intel.entries = intel.entries.map(({ allergies, chronic_conditions, ...rest }) => rest);
+    intel.entries = intel.entries.map(({ allergies, chronic_conditions, chief_complaint, ...rest }) => rest);
   }
   return ok(res, { ...intel, doctor: doc });
 });
@@ -881,7 +922,7 @@ router.post('/clinic/queue/call-next', requireTenant('queue.manage'), async (req
 
   if (!nextEntry) return fail(res, 404, 'QUEUE_EMPTY', 'No waiting patients remaining in queue');
 
-  const result = await transitionQueueEntry({ entryId: nextEntry.id, toStatus: 'CALLED', actor: req.user, reason: 'Called next in OPD queue' });
+  const result = await transitionQueueEntry({ entryId: nextEntry.id, toStatus: 'CALLED', actor: req.user, clinicId: req.clinicId, reason: 'Called next in OPD queue' });
   await broadcastQueueUpdate(session.clinic_id, session.doctor_id, 'queue.patient_called', { token_number: result.entry.token_number });
   return ok(res, result.entry);
 });
@@ -898,7 +939,7 @@ router.post('/clinic/queue/entries/:id/call-next', requireTenant('queue.manage')
       callTarget = await db.prepare("SELECT * FROM queue_entries WHERE session_id = ? AND queue_status = 'WAITING' ORDER BY priority_flag DESC, token_sequence ASC LIMIT 1").get(target.session_id);
       if (!callTarget) return fail(res, 404, 'QUEUE_EMPTY', 'No waiting patients remaining in queue');
     }
-    const result = await transitionQueueEntry({ entryId: callTarget.id, toStatus: 'CALLED', actor: req.user, reason: 'Called from branch/clinic desk' });
+    const result = await transitionQueueEntry({ entryId: callTarget.id, toStatus: 'CALLED', actor: req.user, clinicId: req.clinicId, reason: 'Called from branch/clinic desk' });
     await broadcastQueueUpdate(result.entry.clinic_id, result.entry.doctor_id, 'queue.patient_called', { token_number: result.entry.token_number });
     return ok(res, result.entry);
   } catch (err) {
@@ -912,6 +953,7 @@ router.post('/clinic/queue/entries/:id/start', requireTenant('queue.manage'), as
       entryId: req.params.id,
       toStatus: 'IN_CONSULTATION',
       actor: req.user,
+      clinicId: req.clinicId,
       reason: 'Doctor started consultation',
       roleCheck: (role) => ['DOCTOR', 'CLINIC_OWNER', 'SUPER_ADMIN'].includes(role),
     });
@@ -928,6 +970,7 @@ router.post('/clinic/queue/entries/:id/complete', requireTenant('queue.manage'),
       entryId: req.params.id,
       toStatus: 'COMPLETED',
       actor: req.user,
+      clinicId: req.clinicId,
       reason: 'Consultation completed',
       roleCheck: (role) => ['DOCTOR', 'CLINIC_OWNER', 'SUPER_ADMIN'].includes(role),
     });
@@ -940,7 +983,7 @@ router.post('/clinic/queue/entries/:id/complete', requireTenant('queue.manage'),
 
 router.post('/clinic/queue/entries/:id/skip', requireTenant('queue.manage'), async (req, res) => {
   try {
-    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'SKIPPED', actor: req.user, reason: req.body?.reason || 'Patient did not respond' });
+    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'SKIPPED', actor: req.user, clinicId: req.clinicId, reason: req.body?.reason || 'Patient did not respond' });
     await broadcastQueueUpdate(result.entry.clinic_id, result.entry.doctor_id, 'queue.patient_skipped', { token_number: result.entry.token_number });
     return ok(res, result.entry);
   } catch (err) {
@@ -950,7 +993,7 @@ router.post('/clinic/queue/entries/:id/skip', requireTenant('queue.manage'), asy
 
 router.post('/clinic/queue/entries/:id/recall', requireTenant('queue.manage'), async (req, res) => {
   try {
-    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'CALLED', actor: req.user, reason: 'Recalled skipped token' });
+    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'CALLED', actor: req.user, clinicId: req.clinicId, reason: 'Recalled skipped token' });
     await broadcastQueueUpdate(result.entry.clinic_id, result.entry.doctor_id, 'queue.patient_called', { token_number: result.entry.token_number });
     return ok(res, result.entry);
   } catch (err) {
@@ -960,7 +1003,7 @@ router.post('/clinic/queue/entries/:id/recall', requireTenant('queue.manage'), a
 
 router.post('/clinic/queue/entries/:id/hold', requireTenant('queue.manage'), async (req, res) => {
   try {
-    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'ON_HOLD', actor: req.user, reason: req.body?.reason || 'Sent for lab/vitals check' });
+    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'ON_HOLD', actor: req.user, clinicId: req.clinicId, reason: req.body?.reason || 'Sent for lab/vitals check' });
     await broadcastQueueUpdate(result.entry.clinic_id, result.entry.doctor_id, 'queue.patient_on_hold', { token_number: result.entry.token_number });
     return ok(res, result.entry);
   } catch (err) {
@@ -970,7 +1013,7 @@ router.post('/clinic/queue/entries/:id/hold', requireTenant('queue.manage'), asy
 
 router.post('/clinic/queue/entries/:id/resume', requireTenant('queue.manage'), async (req, res) => {
   try {
-    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'WAITING', actor: req.user, reason: 'Resumed to waiting queue' });
+    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'WAITING', actor: req.user, clinicId: req.clinicId, reason: 'Resumed to waiting queue' });
     await broadcastQueueUpdate(result.entry.clinic_id, result.entry.doctor_id, 'queue.patient_resumed', { token_number: result.entry.token_number });
     return ok(res, result.entry);
   } catch (err) {
@@ -980,7 +1023,7 @@ router.post('/clinic/queue/entries/:id/resume', requireTenant('queue.manage'), a
 
 router.post('/clinic/queue/entries/:id/cancel', requireTenant('queue.manage'), async (req, res) => {
   try {
-    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'CANCELLED', actor: req.user, reason: req.body?.reason || 'Cancelled at clinic' });
+    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'CANCELLED', actor: req.user, clinicId: req.clinicId, reason: req.body?.reason || 'Cancelled at clinic' });
     await broadcastQueueUpdate(result.entry.clinic_id, result.entry.doctor_id, 'queue.patient_cancelled', { token_number: result.entry.token_number });
     return ok(res, result.entry);
   } catch (err) {
@@ -990,7 +1033,7 @@ router.post('/clinic/queue/entries/:id/cancel', requireTenant('queue.manage'), a
 
 router.post('/clinic/queue/entries/:id/no-show', requireTenant('queue.manage'), async (req, res) => {
   try {
-    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'NO_SHOW', actor: req.user, reason: req.body?.reason || 'Marked no-show at clinic desk' });
+    const result = await transitionQueueEntry({ entryId: req.params.id, toStatus: 'NO_SHOW', actor: req.user, clinicId: req.clinicId, reason: req.body?.reason || 'Marked no-show at clinic desk' });
     await broadcastQueueUpdate(result.entry.clinic_id, result.entry.doctor_id, 'queue.patient_no_show', { token_number: result.entry.token_number });
     return ok(res, result.entry);
   } catch (err) {
@@ -1209,7 +1252,7 @@ router.post('/clinic/ehr/prescriptions', requireTenant('prescription.create'), a
   const rxId = uuid();
   const verId = uuid();
   const count = (await db.prepare('SELECT COUNT(*) as c FROM prescriptions').get()).c + 1;
-  const rxNo = `RX-${now.slice(0, 7).replace('-', '')}-${String(count).padStart(4, '0')}-${rxId.slice(0, 3)}`;
+  const rxNo = `RX-${now.slice(0, 7).replace('-', '')}-${String(count).padStart(4, '0')}-${rxId.slice(0, 8)}`;
 
   await withTransaction(async (tx) => {
     await tx.prepare(`
@@ -1270,6 +1313,8 @@ router.patch('/clinic/ehr/prescriptions/:id', requireTenant('prescription.create
 
 router.post('/clinic/ehr/prescriptions/:id/finalize', requireTenant('prescription.publish'), async (req, res) => {
   try {
+    const owned = await getDb().prepare('SELECT id FROM prescriptions WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
+    if (!owned) return fail(res, 404, 'NOT_FOUND', 'Prescription not found');
     const publish = req.body?.publish !== false;
     const updated = await finalizePrescription({ prescriptionId: req.params.id, doctorUser: req.user, publish });
     await generatePrescriptionPdf(updated.id);
@@ -1471,6 +1516,11 @@ router.post('/clinic/payments', requireTenant('billing.manage'), async (req, res
   const { patient_id, appointment_id, amount, payment_method, payment_reference, notes } = req.body || {};
   if (!patient_id || !amount || Number(amount) <= 0) return fail(res, 400, 'VALIDATION_ERROR', 'Valid patient_id and positive amount required');
   const db = getDb();
+  const pat = await db.prepare('SELECT id FROM patients WHERE id = ? AND clinic_id = ?').get(patient_id, req.clinicId);
+  if (!pat) return fail(res, 404, 'PATIENT_NOT_FOUND', 'Patient not found in active clinic');
+  if (appointment_id && !(await db.prepare('SELECT id FROM appointments WHERE id = ? AND clinic_id = ? AND patient_id = ?').get(appointment_id, req.clinicId, patient_id))) {
+    return fail(res, 404, 'APPOINTMENT_NOT_FOUND', 'Appointment not found for this patient');
+  }
   const now = nowIso();
   const id = uuid();
   const count = (await db.prepare('SELECT COUNT(*) as c FROM payment_records').get()).c + 1;
@@ -1766,8 +1816,14 @@ router.get('/clinic/data/export', requireTenant('clinic.view'), async (req, res)
   const db = getDb();
   const patients = await db.prepare('SELECT schid, full_name, phone_number, gender, age, city, created_at FROM patients WHERE clinic_id = ?').all(req.clinicId);
   const lines = ['schid,full_name,phone_number,gender,age,city,created_at'];
+  // Quote every field, and defuse values a spreadsheet would run as a formula (names can come from the public kiosk).
+  const cell = (v) => {
+    let s = String(v ?? '');
+    if (/^[=@\t\r]|^[+-](?!\d+$)/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
   for (const p of patients) {
-    lines.push(`${p.schid},"${p.full_name}",${p.phone_number},${p.gender},${p.age || ''},"${p.city || ''}",${p.created_at}`);
+    lines.push([p.schid, p.full_name, p.phone_number, p.gender, p.age, p.city, p.created_at].map(cell).join(','));
   }
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', 'attachment; filename="clinic-patients-export.csv"');

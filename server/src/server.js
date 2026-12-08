@@ -222,9 +222,15 @@ function createServer() {
 
   app.use((err, _req, res, _next) => {
     console.error('[API Error]', err);
-    res.status(err.status || 500).json({
+    const status = err.status || 500;
+    // Internal errors can quote SQL or file paths; keep those in the server log only.
+    const hide = status >= 500 && !env.IS_DEMO_ENV;
+    res.status(status).json({
       success: false,
-      error: { code: err.code || 'INTERNAL_ERROR', message: err.message || 'Unexpected server error' },
+      error: {
+        code: hide ? 'INTERNAL_ERROR' : err.code || 'INTERNAL_ERROR',
+        message: hide ? 'Unexpected server error' : err.message || 'Unexpected server error',
+      },
     });
   });
 

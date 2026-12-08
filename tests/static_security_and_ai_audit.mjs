@@ -2,8 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
+// Never run the audit against the developer's own SQLite database.
+const AUDIT_DB_PATH = path.join(ROOT, 'server/data/static_audit.db');
+process.env.DB_PATH = AUDIT_DB_PATH;
 const {
   generateSoapDraft,
   evaluatePatientAssistantQuery,
@@ -36,7 +42,7 @@ function scanSecretsAndSast() {
   const findings = [];
   let filesScanned = 0;
   for (const root of SCAN_ROOTS) {
-    for (const file of walkFiles(path.resolve('d:/clinicO', root))) {
+    for (const file of walkFiles(path.resolve(ROOT, root))) {
       filesScanned += 1;
       const content = fs.readFileSync(file, 'utf8');
       for (const pat of SECRET_PATTERNS) {
@@ -55,7 +61,7 @@ function scanSecretsAndSast() {
 
 function auditInfraConfigs() {
   const issues = [];
-  const tfPath = path.resolve('d:/clinicO/deploy/aws/main.tf');
+  const tfPath = path.join(ROOT, 'deploy/aws/main.tf');
   const tf = fs.readFileSync(tfPath, 'utf8');
   for (const reqStr of [
     'storage_encrypted           = true',
@@ -73,12 +79,12 @@ function auditInfraConfigs() {
   const closeBraces = (tf.match(/\}/g) || []).length;
   if (openBraces !== closeBraces) issues.push(`Terraform unbalanced braces: {=${openBraces} }=${closeBraces}`);
 
-  const nginx = fs.readFileSync(path.resolve('d:/clinicO/deploy/nginx.conf'), 'utf8');
+  const nginx = fs.readFileSync(path.join(ROOT, 'deploy/nginx.conf'), 'utf8');
   if (!nginx.includes('Upgrade') || !nginx.includes('socket.io')) {
     issues.push('Nginx missing Socket.IO WebSocket upgrade proxy configuration');
   }
 
-  const composePath = path.resolve('d:/clinicO/docker-compose.yml');
+  const composePath = path.join(ROOT, 'docker-compose.yml');
   if (fs.existsSync(composePath)) {
     const compose = fs.readFileSync(composePath, 'utf8');
     if (!compose.includes('healthcheck')) issues.push('docker-compose.yml missing container healthchecks');
@@ -127,6 +133,9 @@ async function auditClinicalAiSafety() {
     };
   } finally {
     await shutdown();
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { fs.rmSync(AUDIT_DB_PATH + suffix, { force: true }); } catch { /* still open on Windows */ }
+    }
   }
 }
 

@@ -397,6 +397,9 @@ router.post('/patient/appointments/:id/reschedule', async (req, res) => {
     }
     const clash = await db.prepare("SELECT id FROM appointments WHERE id != ? AND doctor_id = ? AND appointment_date = ? AND appointment_time = ? AND status NOT IN ('CANCELLED','NO_SHOW')").get(appt.id, appt.doctor_id, appointment_date, appointment_time);
     if (clash) return fail(res, 409, 'SLOT_CONFLICT', 'Requested slot is unavailable');
+    if (!['CONFIRMED', 'BOOKED'].includes(appt.status)) {
+      return fail(res, 400, 'INVALID_APPOINTMENT_STATE', `Cannot reschedule a ${appt.status} appointment`);
+    }
     await db.prepare('UPDATE appointments SET appointment_date = ?, appointment_time = ? WHERE id = ?').run(appointment_date, appointment_time, appt.id);
     return ok(res, await db.prepare('SELECT * FROM appointments WHERE id = ?').get(appt.id));
   });
@@ -410,6 +413,9 @@ router.post('/patient/appointments/:id/cancel', async (req, res) => {
     if (!appt) return fail(res, 404, 'NOT_FOUND', 'Appointment not found');
     if (!(await isPatientOwnedRecord(db, req.user, appt.patient_id))) {
       return fail(res, 403, 'FORBIDDEN', 'You may only cancel your own appointments');
+    }
+    if (!['CONFIRMED', 'BOOKED', 'CHECKED_IN'].includes(appt.status)) {
+      return fail(res, 400, 'INVALID_APPOINTMENT_STATE', `Cannot cancel a ${appt.status} appointment`);
     }
     await db.prepare("UPDATE appointments SET status = 'CANCELLED', cancellation_reason = ? WHERE id = ?").run(reason || 'Cancelled by patient', appt.id);
     await db.prepare("UPDATE queue_entries SET queue_status = 'CANCELLED', journey_stage = 'APPOINTMENT_CANCELLED', cancelled_at = ? WHERE appointment_id = ?").run(nowIso(), appt.id);

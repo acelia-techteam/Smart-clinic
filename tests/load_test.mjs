@@ -1,10 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
 
-const LOAD_DB_PATH = path.resolve('d:/clinicO/server/data/load_test.db');
+const LOAD_DB_PATH = path.join(ROOT, 'server/data/load_test.db');
 process.env.DB_PATH = LOAD_DB_PATH;
 process.env.DISABLE_RATE_LIMIT = 'true';
 if (!process.env.DATABASE_URL && fs.existsSync(LOAD_DB_PATH)) fs.unlinkSync(LOAD_DB_PATH);

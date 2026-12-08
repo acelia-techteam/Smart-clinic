@@ -21,7 +21,7 @@ if (-not $isAdmin) {
 
 Write-Host "=== 1. Pre-Install PostgreSQL 18.6 Backup ===" -ForegroundColor Cyan
 $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
-$backupDir = "D:\clinicO\server\data\backups\pre_infra_$stamp"
+$backupDir = Join-Path (Split-Path $PSScriptRoot -Parent) "server\data\backups\pre_infra_$stamp"
 New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
 $env:PGPASSWORD = 'ScosOwner2026!'
 & 'C:\Program Files\PostgreSQL\18\bin\pg_basebackup.exe' -h 127.0.0.1 -p 5433 -U scos_owner -D "$backupDir\pg_base" -X fetch -F p -c fast

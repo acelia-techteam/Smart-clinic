@@ -4,10 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { io as ioClient } from 'socket.io-client';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
 
-const TEST_DB_PATH = path.resolve('d:/clinicO/server/data/phase1_to_4_regression.db');
+const TEST_DB_PATH = path.join(ROOT, 'server/data/phase1_to_4_regression.db');
 process.env.DB_PATH = TEST_DB_PATH;
 process.env.DISABLE_RATE_LIMIT = 'true';
 if (!process.env.DATABASE_URL && fs.existsSync(TEST_DB_PATH)) {
@@ -110,8 +113,10 @@ test('Phase 1: Auth Hardening, Refresh Revocation on Logout, Query-Token Rejecti
   });
   const adminToken = adminLogin.json.data.access_token;
   const regPhone = `97${String(Date.now()).slice(-8)}`;
+  await req('POST', '/auth/request-otp', { body: { phone_number: regPhone, purpose: 'SIGNUP' } });
   const reg = await req('POST', '/auth/register', {
     body: {
+      otp_code: '123456',
       full_name: 'Temp Suspend User',
       email: `susp_${Date.now()}@example.in`,
       phone_number: regPhone,
@@ -182,8 +187,10 @@ test('Phase 2: Magic-Byte Upload Security, Onboarding FSM, Doc Credentials & Rol
 
   const ownerEmail = `onboard_${Date.now()}@clinicos.in`;
   const ownerPhone = `96${String(Date.now()).slice(-8)}`;
+  await req('POST', '/auth/request-otp', { body: { phone_number: ownerPhone, purpose: 'SIGNUP' } });
   const reg = await req('POST', '/auth/register', {
     body: {
+      otp_code: '123456',
       full_name: 'Onboarding Phase2 Owner',
       email: ownerEmail,
       phone_number: ownerPhone,

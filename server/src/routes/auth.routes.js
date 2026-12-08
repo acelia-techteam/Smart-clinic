@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const env = require('../config/env');
-const { getDb, uuid, generateSchid, nowIso, withSystemRlsBypass } = require('../db/database');
+const { getDb, withTransaction, uuid, generateSchid, nowIso, withSystemRlsBypass } = require('../db/database');
 const {
   signAccessToken,
   signRefreshToken,
@@ -67,6 +67,50 @@ async function verifyOtpRecord(db, targetKey, code, { allowDemoShortcut = false 
   }
   await db.prepare('UPDATE otp_verifications SET is_verified = 1 WHERE id = ?').run(otpRow.id);
   return { ok: true, otpId: otpRow.id };
+}
+
+// Link clinic-created (walk-in) records to a newly verified mobile number, and make sure one record exists.
+// Call only after the number has been proven by OTP.
+async function linkPatientRecords(db, { userId, fullName, phone, email, now }) {
+  await db.prepare('UPDATE patients SET user_id = ? WHERE phone_number = ? AND user_id IS NULL').run(userId, phone);
+  const linked = await db.prepare('SELECT id FROM patients WHERE user_id = ? LIMIT 1').get(userId);
+  if (linked) return;
+  const clinic = await db.prepare("SELECT id FROM clinics WHERE verification_status = 'APPROVED' LIMIT 1").get();
+  if (!clinic) return;
+  const taken = await db.prepare('SELECT id FROM patients WHERE clinic_id = ? AND phone_number = ?').get(clinic.id, phone);
+  if (taken) return;
+  await db.prepare('INSERT INTO patients (id, user_id, clinic_id, schid, full_name, phone_number, email, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(uuid(), userId, clinic.id, generateSchid(), fullName, phone, email, now);
+}
+
+// MFA codes use their own key and are sent to the account's mobile and/or email.
+async function issueMfaChallenge(db, user) {
+  const smsGw = hasLiveSmsGateway();
+  const emailGw = hasLiveEmailGateway();
+  const canSms = smsGw.configured && Boolean(user.phone_number);
+  const canEmail = emailGw.configured && Boolean(user.email);
+  const isLive = canSms || canEmail;
+  if (!isLive && !env.IS_DEMO_ENV) {
+    return { ok: false, status: 503, code: 'MFA_DELIVERY_UNCONFIGURED', message: 'No SMS or email gateway is available to deliver the MFA code' };
+  }
+  const code = isLive ? String(crypto.randomInt(100000, 999999)) : '654321';
+  const key = `mfa:${user.id}`;
+  const expiresAt = new Date(Date.now() + 300000).toISOString();
+  await db.prepare('INSERT INTO otp_verifications (id, phone_number, otp_hash, expires_at, resend_available_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(uuid(), key, hashOtp(code, key), expiresAt, expiresAt, nowIso());
+  let delivered = false;
+  if (canSms) {
+    const sms = await sendSmsGateway({ phone: user.phone_number, message: `Your Smart Clinic OS sign-in code is ${code}. Valid for 5 minutes.`, dltTemplateId: 'OTP_LOGIN' });
+    delivered = delivered || Boolean(sms.sent);
+  }
+  if (canEmail) {
+    const mail = await sendEmailGateway({ to: user.email, ...buildOtpEmailTemplate(code, 'Sign-in') });
+    delivered = delivered || Boolean(mail.sent);
+  }
+  if (isLive && !delivered) {
+    return { ok: false, status: 502, code: 'MFA_DELIVERY_FAILED', message: 'Could not deliver the MFA code. Please try again.' };
+  }
+  return { ok: true, sandbox: !isLive };
 }
 
 function buildOtpEmailTemplate(code, purposeLabel = 'Verification') {
@@ -179,25 +223,21 @@ router.post('/verify-otp', async (req, res) => {
       const assignedRole = ['PATIENT', 'CLINIC_OWNER', 'HOME_PROVIDER'].includes(role) ? role : 'PATIENT';
       const cleanName = String(full_name || '').trim() || 'Smart Clinic User';
       const cleanEmail = email ? String(email).trim().toLowerCase() : null;
-      await db.prepare(`
-        INSERT INTO users (id, phone_number, email, full_name, role, dpdp_consent_accepted, dpdp_consent_at, is_active, is_verified, last_login_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 1, ?, 1, 1, ?, ?, ?)
-      `).run(uid, phone, cleanEmail, cleanName, assignedRole, now, now, now, now);
+      await withTransaction(async (tx) => {
+        await tx.prepare(`
+          INSERT INTO users (id, phone_number, email, full_name, role, dpdp_consent_accepted, dpdp_consent_at, is_active, is_verified, last_login_at, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 1, ?, 1, 1, ?, ?, ?)
+        `).run(uid, phone, cleanEmail, cleanName, assignedRole, now, now, now, now);
 
-      if (assignedRole === 'PATIENT') {
-        const clinic = await db.prepare("SELECT id FROM clinics WHERE verification_status = 'APPROVED' LIMIT 1").get();
-        if (clinic) {
-          await db.prepare(`
-            INSERT INTO patients (id, user_id, clinic_id, schid, full_name, phone_number, email, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(uuid(), uid, clinic.id, generateSchid(), cleanName, phone, cleanEmail, now);
+        if (assignedRole === 'PATIENT') {
+          await linkPatientRecords(tx, { userId: uid, fullName: cleanName, phone, email: cleanEmail, now });
+        } else if (assignedRole === 'HOME_PROVIDER') {
+          await tx.prepare(`
+            INSERT INTO healthcare_provider_profiles (id, user_id, full_name, specialty, council_registration_number, qualification, verification_status, created_at)
+            VALUES (?, ?, ?, 'Registered Nurse', ?, 'B.Sc Nursing', 'DRAFT', ?)
+          `).run(uuid(), uid, cleanName, `PEND-${Date.now().toString().slice(-6)}`, now);
         }
-      } else if (assignedRole === 'HOME_PROVIDER') {
-        await db.prepare(`
-          INSERT INTO healthcare_provider_profiles (id, user_id, full_name, specialty, council_registration_number, qualification, verification_status, created_at)
-          VALUES (?, ?, ?, 'Registered Nurse', ?, 'B.Sc Nursing', 'DRAFT', ?)
-        `).run(uuid(), uid, cleanName, `PEND-${Date.now().toString().slice(-6)}`, now);
-      }
+      });
       user = await db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
     } else {
       if (!user.is_active) return fail(res, 401, 'ACCOUNT_INACTIVE', 'User account is inactive');
@@ -235,26 +275,17 @@ router.post('/login-password', async (req, res) => {
 
     if (user.mfa_enabled) {
       if (!mfa_code) {
-        const mfaKey = `mfa:${user.id}`;
-        const dynamicCode = env.IS_DEMO_ENV ? '654321' : String(crypto.randomInt(100000, 999999));
-        const expiresAt = new Date(Date.now() + 300000).toISOString();
-        await db.prepare('INSERT INTO otp_verifications (id, phone_number, otp_hash, expires_at, resend_available_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(uuid(), mfaKey, hashOtp(dynamicCode, mfaKey), expiresAt, expiresAt, nowIso());
+        const issued = await issueMfaChallenge(db, user);
+        if (!issued.ok) return fail(res, issued.status, issued.code, issued.message);
         const challengeToken = jwt.sign({ sub: user.id, type: 'mfa_challenge' }, env.JWT_SECRET, { expiresIn: '5m' });
         return ok(res, {
           mfa_required: true,
           mfa_challenge_token: challengeToken,
-          sandbox_hint: env.IS_DEMO_ENV ? 'Use MFA code 654321' : undefined,
+          sandbox_hint: issued.sandbox ? 'Use MFA code 654321' : undefined,
         });
       }
-      if (!(env.IS_DEMO_ENV && String(mfa_code).trim() === '654321')) {
-        const mfaKey = `mfa:${user.id}`;
-        const row = await db.prepare('SELECT * FROM otp_verifications WHERE phone_number = ? AND is_verified = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1').get(mfaKey, nowIso());
-        if (!row || hashOtp(String(mfa_code).trim(), mfaKey) !== row.otp_hash) {
-          return fail(res, 401, 'INVALID_MFA', 'Invalid MFA verification code');
-        }
-        await db.prepare('UPDATE otp_verifications SET is_verified = 1 WHERE id = ?').run(row.id);
-      }
+      const check = await verifyOtpRecord(db, `mfa:${user.id}`, mfa_code);
+      if (!check.ok) return fail(res, check.status, check.status === 429 ? check.code : 'INVALID_MFA', check.status === 429 ? check.message : 'Invalid MFA verification code');
     }
 
     await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(nowIso(), user.id);
@@ -271,14 +302,8 @@ router.post('/mfa/verify', async (req, res) => {
       const payload = jwt.verify(mfa_challenge_token, env.JWT_SECRET);
       if (payload.type !== 'mfa_challenge') return fail(res, 401, 'INVALID_CHALLENGE', 'Invalid MFA challenge');
       const db = getDb();
-      if (!(env.IS_DEMO_ENV && String(mfa_code).trim() === '654321')) {
-        const mfaKey = `mfa:${payload.sub}`;
-        const row = await db.prepare('SELECT * FROM otp_verifications WHERE phone_number = ? AND is_verified = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1').get(mfaKey, nowIso());
-        if (!row || hashOtp(String(mfa_code).trim(), mfaKey) !== row.otp_hash) {
-          return fail(res, 401, 'INVALID_MFA', 'Invalid MFA verification code');
-        }
-        await db.prepare('UPDATE otp_verifications SET is_verified = 1 WHERE id = ?').run(row.id);
-      }
+      const check = await verifyOtpRecord(db, `mfa:${payload.sub}`, mfa_code);
+      if (!check.ok) return fail(res, check.status, check.status === 429 ? check.code : 'INVALID_MFA', check.status === 429 ? check.message : 'Invalid MFA verification code');
       const user = await db.prepare('SELECT * FROM users WHERE id = ?').get(payload.sub);
       if (!user || !user.is_active) return fail(res, 401, 'ACCOUNT_INACTIVE', 'User account is inactive');
       if (user.is_suspended) return fail(res, 403, 'ACCOUNT_SUSPENDED', 'Account suspended. Contact platform administrator.');
@@ -321,14 +346,12 @@ router.post('/register', async (req, res) => {
     const existing = await db.prepare('SELECT id FROM users WHERE phone_number = ? OR (email IS NOT NULL AND LOWER(email) = LOWER(?))').get(phone, cleanEmail || '');
     if (existing) return fail(res, 409, 'USER_EXISTS', 'An account with this mobile or email already exists');
 
-    let phoneVerified = 1;
-    if (otp_code !== undefined && otp_code !== null && String(otp_code).trim() !== '') {
-      const otpCheck = await verifyOtpRecord(db, phone, otp_code, { allowDemoShortcut: false });
-      if (!otpCheck.ok) return fail(res, otpCheck.status, otpCheck.code, otpCheck.message);
-      phoneVerified = 1;
-    } else if (env.REQUIRE_SIGNUP_OTP) {
+    // Records are matched to accounts by mobile number, so ownership of the number must be proven.
+    if (!String(otp_code ?? '').trim()) {
       return fail(res, 400, 'OTP_REQUIRED', 'Mobile OTP verification is required to complete signup');
     }
+    const otpCheck = await verifyOtpRecord(db, phone, otp_code);
+    if (!otpCheck.ok) return fail(res, otpCheck.status, otpCheck.code, otpCheck.message);
 
     let emailVerified = 0;
     if (cleanEmail && email_code !== undefined && email_code !== null && String(email_code).trim() !== '') {
@@ -342,23 +365,21 @@ router.post('/register', async (req, res) => {
     const allowedRole = ['PATIENT', 'CLINIC_OWNER', 'HOME_PROVIDER'].includes(role) ? role : 'PATIENT';
     const pwdHash = bcrypt.hashSync(password, 10);
 
-    await db.prepare(`
-      INSERT INTO users (id, phone_number, email, password_hash, full_name, role, email_verified, dpdp_consent_accepted, dpdp_consent_at, is_active, is_verified, last_login_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?)
-    `).run(uid, phone, cleanEmail, pwdHash, String(full_name).trim(), allowedRole, emailVerified, now, phoneVerified, now, now, now);
+    await withTransaction(async (tx) => {
+      await tx.prepare(`
+        INSERT INTO users (id, phone_number, email, password_hash, full_name, role, email_verified, dpdp_consent_accepted, dpdp_consent_at, is_active, is_verified, last_login_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 1, 1, ?, ?, ?)
+      `).run(uid, phone, cleanEmail, pwdHash, String(full_name).trim(), allowedRole, emailVerified, now, now, now, now);
 
-    if (allowedRole === 'PATIENT') {
-      const clinic = await db.prepare("SELECT id FROM clinics WHERE verification_status = 'APPROVED' LIMIT 1").get();
-      if (clinic) {
-        await db.prepare('INSERT INTO patients (id, user_id, clinic_id, schid, full_name, phone_number, email, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(uuid(), uid, clinic.id, generateSchid(), String(full_name).trim(), phone, cleanEmail, now);
+      if (allowedRole === 'PATIENT') {
+        await linkPatientRecords(tx, { userId: uid, fullName: String(full_name).trim(), phone, email: cleanEmail, now });
+      } else if (allowedRole === 'HOME_PROVIDER') {
+        await tx.prepare(`
+          INSERT INTO healthcare_provider_profiles (id, user_id, full_name, specialty, council_registration_number, qualification, verification_status, created_at)
+          VALUES (?, ?, ?, 'Registered Nurse', ?, 'B.Sc Nursing', 'DRAFT', ?)
+        `).run(uuid(), uid, String(full_name).trim(), `PEND-${Date.now().toString().slice(-6)}`, now);
       }
-    } else if (allowedRole === 'HOME_PROVIDER') {
-      await db.prepare(`
-        INSERT INTO healthcare_provider_profiles (id, user_id, full_name, specialty, council_registration_number, qualification, verification_status, created_at)
-        VALUES (?, ?, ?, 'Registered Nurse', ?, 'B.Sc Nursing', 'DRAFT', ?)
-      `).run(uuid(), uid, String(full_name).trim(), `PEND-${Date.now().toString().slice(-6)}`, now);
-    }
+    });
 
     let emailDispatchStatus = null;
     const emailGw = hasLiveEmailGateway();
@@ -577,12 +598,10 @@ router.post('/activate', async (req, res) => {
     const clean = String(identifier).trim();
     const phone = sanitizePhone(clean);
     const hasLiveChannel = hasLiveSmsGateway().configured || hasLiveEmailGateway().configured;
-    if (!( !hasLiveChannel && env.IS_DEMO_ENV && String(activation_code || '123456').trim() === '123456')) {
-      const otpRow = await db.prepare('SELECT * FROM otp_verifications WHERE phone_number IN (?, ?) AND is_verified = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1').get(phone, `email:${clean.toLowerCase()}`, nowIso());
-      if (!activation_code || !otpRow || hashOtp(String(activation_code).trim(), otpRow.phone_number) !== otpRow.otp_hash) {
-        return fail(res, 400, 'INVALID_CODE', 'Invalid or expired activation code');
-      }
-      await db.prepare('UPDATE otp_verifications SET is_verified = 1 WHERE id = ?').run(otpRow.id);
+    const codeKey = clean.includes('@') ? `email:${clean.toLowerCase()}` : phone;
+    const check = await verifyOtpRecord(db, codeKey, activation_code, { allowDemoShortcut: !hasLiveChannel });
+    if (!check.ok) {
+      return fail(res, check.status === 429 ? 429 : 400, check.status === 429 ? check.code : 'INVALID_CODE', check.status === 429 ? check.message : 'Invalid or expired activation code');
     }
     const user = await db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?) OR phone_number = ?').get(clean, phone);
     if (!user) return fail(res, 404, 'USER_NOT_FOUND', 'Account not found');

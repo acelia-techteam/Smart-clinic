@@ -92,13 +92,17 @@ export default function ReceptionistDashboardPage() {
                   header: 'Quick Actions',
                   render: (r) => (
                     <div className="rowWrap">
-                      {!['CHECKED_IN', 'IN_CONSULTATION', 'COMPLETED', 'CANCELLED'].includes(r.status) && (
+                      {!['CHECKED_IN', 'IN_CONSULTATION', 'COMPLETED', 'CANCELLED', 'NO_SHOW'].includes(r.status) && (
                         <Button
                           size="sm"
                           variant="secondary"
                           onClick={async () => {
-                            await api.post(`/clinic/appointments/${r.id}/check-in`, {});
-                            notify('Patient checked in & token issued', 'success');
+                            try {
+                              await api.post(`/clinic/appointments/${r.id}/check-in`, {});
+                              notify('Patient checked in & token issued', 'success');
+                            } catch (e) {
+                              notify(e.message, 'error');
+                            }
                             load();
                           }}
                         >

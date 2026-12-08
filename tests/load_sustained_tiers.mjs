@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const require = createRequire(import.meta.url);
 
@@ -391,7 +394,7 @@ async function runBenchmark() {
       tiers: tierResults,
     };
 
-    const outPath = path.resolve('d:/clinicO/tests/sustained_benchmark_results.json');
+    const outPath = path.join(ROOT, 'tests/sustained_benchmark_results.json');
     fs.writeFileSync(outPath, JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));
 

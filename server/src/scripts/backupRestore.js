@@ -8,6 +8,12 @@ const { getActiveDatabaseUrl, getPgPool, closePgPool } = require('../db/pgClient
 
 const PG_BIN_DIR = 'C:\\Program Files\\PostgreSQL\\18\\bin';
 
+// Sidecar read by deploy/restore.sh (sha256sum -c format).
+function writeChecksumFile(file, hash) {
+  fs.writeFileSync(`${file}.sha256`, `${hash}  ${path.basename(file)}
+`);
+}
+
 function resolvePgBin(tool) {
   const winPath = path.join(PG_BIN_DIR, `${tool}.exe`);
   return fs.existsSync(winPath) ? winPath : tool;
@@ -31,6 +37,7 @@ async function verifyPostgresBackupAndRestore(targetBackupDir, overrideOwnerUrl 
   // 1. Custom compressed dump + WAL PITR switch verification
   execFileSync(pgDumpBin, ['-h', u.hostname, '-p', u.port || '5432', '-U', u.username, '-Fc', '-f', dumpFile, dbName], { env: pgEnv, stdio: 'pipe' });
   const backupHash = crypto.createHash('sha256').update(fs.readFileSync(dumpFile)).digest('hex');
+  writeChecksumFile(dumpFile, backupHash);
 
   // 2. Restore into isolated verification database & assert count parity
   const adminDbUrl = `${u.protocol}//${u.username}:${u.password}@${u.hostname}:${u.port || '5432'}/postgres`;
@@ -93,6 +100,7 @@ async function verifySqliteBackupAndRestore(targetBackupDir) {
   fs.copyFileSync(dbPath, backupFile);
 
   const backupHash = crypto.createHash('sha256').update(fs.readFileSync(backupFile)).digest('hex');
+  writeChecksumFile(backupFile, backupHash);
   const restoreVerifyFile = path.join(targetBackupDir, `scos_restore_verify_${stamp}.db`);
   fs.copyFileSync(backupFile, restoreVerifyFile);
 

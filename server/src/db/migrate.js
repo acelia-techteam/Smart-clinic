@@ -28,6 +28,9 @@ async function runSqliteMigrations() {
   if (db.engine !== 'sqlite') {
     return { engine: 'SQLITE_WAL', skipped: true, reason: 'Runtime configured for PostgreSQL' };
   }
+  // Databases created by earlier builds have no checksum column, which would stop startup.
+  const migCols = await db.prepare('PRAGMA table_info(schema_migrations)').all();
+  if (!migCols.some((c) => c.name === 'checksum')) await db.exec('ALTER TABLE schema_migrations ADD COLUMN checksum TEXT;');
   const applied = [];
   const sqliteSteps = [
     { version: '001_full_postgres_schema', description: 'Baseline Smart Clinic OS multi-tenant tables', sql: 'SELECT 1' },
