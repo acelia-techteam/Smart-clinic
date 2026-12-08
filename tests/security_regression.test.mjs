@@ -272,11 +272,11 @@ test('in production, only a captured and fully paid webhook activates a plan', a
   const orderStatus = () => withSystemRlsBypass(async () => (
     await getDb().prepare('SELECT status FROM subscription_payments WHERE razorpay_order_id = ?').get(order.razorpay_order_id)
   ).status);
-  const webhook = async (event, amount) => {
+  const webhook = async (event, amount, orderRef = { order_id: order.razorpay_order_id, notes: [] }) => {
     const body = JSON.stringify({
       event,
-      event_id: `evt_${RUN}_${event}_${amount}`,
-      payload: { payment: { entity: { id: `pay_${RUN}`, amount, currency: 'INR', notes: { clinic_id: clinicId, order_id: order.razorpay_order_id } } } },
+      event_id: `evt_${RUN}_${event}_${amount}_${orderRef.order_id ? 'entity' : 'notes'}`,
+      payload: { payment: { entity: { id: `pay_${RUN}`, amount, currency: 'INR', ...orderRef } } },
     });
     const signature = crypto.createHmac('sha256', env.RAZORPAY_WEBHOOK_SECRET).update(body).digest('hex');
     const res = await fetch(`${baseUrl}/webhooks/razorpay`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': signature }, body });
@@ -289,6 +289,13 @@ test('in production, only a captured and fully paid webhook activates a plan', a
     assert.equal(await orderStatus(), 'CREATED', 'authorised is not captured');
     await webhook('payment.captured', 100);
     assert.equal(await orderStatus(), 'CREATED', 'underpaid');
+    await webhook('payment.captured', order.amount_paise, { notes: { clinic_id: clinicId, order_id: order.razorpay_order_id } });
+    assert.equal(await orderStatus(), 'CREATED', 'notes are set by the payer and must not pick the order');
+    await assert.rejects(
+      withSystemRlsBypass(async () => billing.createRazorpaySubscriptionOrder(clinicId, 'PRO')),
+      { status: 503 },
+      'no made-up orders in production'
+    );
     await webhook('payment.captured', order.amount_paise);
     assert.equal(await orderStatus(), 'SUCCESS');
   } finally {
@@ -311,10 +318,99 @@ test('two clinics can each activate a paid plan in the same month', async () => 
     const { token, clinicId } = await newClinicOwner(n);
     const order = await req('POST', '/clinic/subscriptions/create-order', { token, clinicId, body: { plan_id: plan.id } });
     assert.ok(order.data?.razorpay_order_id, JSON.stringify(order.json));
+    assert.equal(order.data.gateway, 'SIMULATED');
     const paid = await req('POST', '/clinic/subscriptions/verify-payment', {
       token, clinicId,
       body: { razorpay_order_id: order.data.razorpay_order_id, razorpay_payment_id: `pay_${RUN}_${n}`, razorpay_signature: 'demo_sig_ok' },
     });
     assert.equal(paid.status, 200, JSON.stringify(paid.json));
   }
+});
+
+// Pretend real keys are configured and answer Razorpay's API ourselves.
+async function withRazorpayKeys(respond, fn) {
+  const env = require('../server/src/config/env');
+  const saved = { id: env.RAZORPAY_KEY_ID, secret: env.RAZORPAY_KEY_SECRET };
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  env.RAZORPAY_KEY_ID = 'rzp_test_regression';
+  env.RAZORPAY_KEY_SECRET = 'regression_secret';
+  globalThis.fetch = async (url, opts) => {
+    if (!String(url).startsWith('https://api.razorpay.com/')) return realFetch(url, opts);
+    calls.push({ url: String(url), opts });
+    return respond();
+  };
+  try {
+    await fn(calls);
+  } finally {
+    globalThis.fetch = realFetch;
+    env.RAZORPAY_KEY_ID = saved.id;
+    env.RAZORPAY_KEY_SECRET = saved.secret;
+  }
+}
+
+const gatewayReply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+test('with Razorpay keys, the order is created at Razorpay and only a real signature activates it', async () => {
+  const { token, clinicId } = await newClinicOwner('14');
+  const razorpayOrderId = `order_REG${RUN}`;
+  await withRazorpayKeys(() => gatewayReply(200, { id: razorpayOrderId, status: 'created' }), async (calls) => {
+    const order = await req('POST', '/clinic/subscriptions/create-order', { token, clinicId, body: { plan_id: 'PRO' } });
+    assert.equal(order.status, 200, JSON.stringify(order.json));
+    assert.equal(order.data.razorpay_order_id, razorpayOrderId);
+    assert.equal(order.data.gateway, 'RAZORPAY');
+    assert.equal(JSON.stringify(order.json).includes('regression_secret'), false);
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://api.razorpay.com/v1/orders');
+    assert.equal(calls[0].opts.method, 'POST');
+    assert.equal(calls[0].opts.headers.Authorization, `Basic ${Buffer.from('rzp_test_regression:regression_secret').toString('base64')}`);
+    const sent = JSON.parse(calls[0].opts.body);
+    assert.equal(sent.amount, order.data.amount_paise);
+    assert.ok(Number.isInteger(sent.amount));
+    assert.equal(sent.currency, 'INR');
+    assert.ok(sent.receipt.length <= 40);
+
+    const verify = (razorpay_signature) => req('POST', '/clinic/subscriptions/verify-payment', {
+      token, clinicId, body: { razorpay_order_id: razorpayOrderId, razorpay_payment_id: `pay_real_${RUN}`, razorpay_signature },
+    });
+    assert.equal((await verify('demo_sig_forged')).status, 400, 'demo signature');
+    assert.equal((await verify(undefined)).status, 400, 'missing signature');
+    const signature = crypto.createHmac('sha256', 'regression_secret').update(`${razorpayOrderId}|pay_real_${RUN}`).digest('hex');
+    assert.equal((await verify(signature)).status, 200);
+  });
+});
+
+test('a Razorpay outage fails the order without using up the coupon', async () => {
+  const { getDb, withSystemRlsBypass } = require('../server/src/db/database');
+  const used = () => withSystemRlsBypass(async () => (
+    await getDb().prepare("SELECT used_count FROM coupons WHERE code = 'CLINICLAUNCH20'").get()
+  ).used_count);
+  const { token, clinicId } = await newClinicOwner('15');
+  const before = await used();
+  await withRazorpayKeys(() => gatewayReply(500, { error: { description: 'down' } }), async () => {
+    const order = await req('POST', '/clinic/subscriptions/create-order', { token, clinicId, body: { plan_id: 'PRO', coupon_code: 'CLINICLAUNCH20' } });
+    assert.equal(order.status, 502, JSON.stringify(order.json));
+  });
+  assert.equal(await used(), before);
+});
+
+test('public kiosk check-in never reveals who a mobile number belongs to', async () => {
+  const phone = phoneFor('16');
+  const storedName = `Hidden Patient ${RUN}`;
+  const desk = await login('receptionist@smartclinicos.in');
+  const registered = await req('POST', '/clinic/patients', { token: desk, clinicId: 'cln_careplus', body: { full_name: storedName, phone_number: phone } });
+  assert.equal(registered.status, 201);
+
+  const checkin = () => req('POST', '/kiosk/cln_careplus/checkin', { body: { phone_number: phone, doctor_id: 'doc_sunita' } });
+  const walkIn = await checkin();
+  assert.equal(walkIn.status, 201);
+  const booked = await checkin();
+  assert.equal(booked.status, 200);
+  assert.equal(booked.data.mode, 'EXISTING_APPOINTMENT');
+  assert.equal(booked.data.token_number, walkIn.data.token_number);
+
+  for (const r of [walkIn, booked]) assert.equal(JSON.stringify(r.json).includes(storedName), false, 'stored name');
+  assert.equal('doctor_name' in booked.data, false);
+  assert.equal('booking_ref' in booked.data, false);
 });

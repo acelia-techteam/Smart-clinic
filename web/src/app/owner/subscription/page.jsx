@@ -7,6 +7,7 @@ import { Button, Card, InputField, SelectField } from '@/components/ui/primitive
 import { DataTable, ProgressBar, SkeletonLoader, StatusBadge } from '@/components/ui/dataDisplay';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
+import { payWithRazorpay } from '@/lib/razorpay';
 import { formatDateIN, formatINR } from '@/lib/i18n';
 
 export default function OwnerSubscriptionPage() {
@@ -65,11 +66,18 @@ export default function OwnerSubscriptionPage() {
         billing_interval: annual ? 'ANNUAL' : 'MONTHLY',
         coupon_code: appliedCoupon?.code || couponCode || undefined,
       });
-      await api.post('/clinic/subscriptions/verify-payment', {
-        razorpay_order_id: order.razorpay_order_id,
-        razorpay_payment_id: `pay_${Date.now()}`,
-        razorpay_signature: `demo_sig_${order.razorpay_order_id}`,
-      });
+      const payment = order.gateway === 'SIMULATED'
+        ? {
+            razorpay_order_id: order.razorpay_order_id,
+            razorpay_payment_id: `pay_${Date.now()}`,
+            razorpay_signature: `demo_sig_${order.razorpay_order_id}`,
+          }
+        : await payWithRazorpay(order, `${plan.name} subscription`);
+      if (!payment) {
+        notify('Payment was not completed.', 'info');
+        return;
+      }
+      await api.post('/clinic/subscriptions/verify-payment', payment);
       notify(`Subscribed to ${plan.name} with GST Invoice issued!`, 'success');
       await load();
     } catch (err) {

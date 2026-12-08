@@ -59,6 +59,39 @@ async function checkPlanEntitlement(clinicId, { resource = null, feature = null 
   return { allowed: true };
 }
 
+const DEMO_RAZORPAY_KEY_ID = 'rzp_test_smartclinicos';
+const hasRazorpayKeys = () => Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET && env.RAZORPAY_KEY_ID !== DEMO_RAZORPAY_KEY_ID);
+// Offline checkout for local demos. Never available once real keys are configured.
+const isSimulatedCheckout = () => env.IS_DEMO_ENV && !hasRazorpayKeys();
+
+async function createGatewayOrder({ amountPaise, receipt, notes }) {
+  if (isSimulatedCheckout()) return { id: `order_${crypto.randomBytes(8).toString('hex')}`, gateway: 'SIMULATED' };
+  if (!hasRazorpayKeys()) throw Object.assign(new Error('Online payments are not configured'), { status: 503 });
+
+  const unavailable = () => Object.assign(new Error('Payment gateway is unavailable. Please try again.'), { status: 502 });
+  let res;
+  try {
+    res = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64')}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ amount: amountPaise, currency: 'INR', receipt, notes }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (err) {
+    console.error('[Razorpay] order request failed:', err.message);
+    throw unavailable();
+  }
+  const order = await res.json().catch(() => ({}));
+  if (!res.ok || !order.id) {
+    console.error('[Razorpay] order rejected:', res.status, order.error?.description || '');
+    throw unavailable();
+  }
+  return { id: order.id, gateway: 'RAZORPAY' };
+}
+
 async function createRazorpaySubscriptionOrder(clinicId, planId, billingInterval = 'MONTHLY', couponCode = '') {
   const db = getDb();
   const plan = await db.prepare('SELECT * FROM subscription_plans WHERE id = ? OR code = ?').get(planId, planId);
@@ -70,16 +103,24 @@ async function createRazorpaySubscriptionOrder(clinicId, planId, billingInterval
   if (couponCode) {
     const cpn = await db.prepare("SELECT * FROM coupons WHERE UPPER(code) = UPPER(?) AND is_active = 1 AND expires_at > ? AND used_count < max_uses").get(couponCode.trim(), nowIso());
     if (!cpn) throw Object.assign(new Error('Invalid or expired coupon code'), { status: 400 });
-    const inc = await db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE code = ? AND used_count < max_uses').run(cpn.code);
-    if (!inc.changes) throw Object.assign(new Error('Coupon usage limit has been exhausted'), { status: 409 });
     discountAmount = Number(((rawBase * cpn.discount_pct) / 100).toFixed(2));
     appliedCoupon = { code: cpn.code, discount_pct: cpn.discount_pct, discount_amount: discountAmount };
   }
   const baseAmount = Math.max(0, Number((rawBase - discountAmount).toFixed(2)));
   const gstAmount = Number((baseAmount * 0.18).toFixed(2));
   const totalAmount = Number((baseAmount + gstAmount).toFixed(2));
-  const orderId = `order_${crypto.randomBytes(8).toString('hex')}`;
   const paymentId = uuid();
+  const gatewayOrder = await createGatewayOrder({
+    amountPaise: Math.round(totalAmount * 100),
+    receipt: paymentId,
+    notes: { clinic_id: clinicId },
+  });
+  const orderId = gatewayOrder.id;
+  // Counted only once the gateway has accepted the order, so a failed attempt does not use it up.
+  if (appliedCoupon) {
+    const inc = await db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE code = ? AND used_count < max_uses').run(appliedCoupon.code);
+    if (!inc.changes) throw Object.assign(new Error('Coupon usage limit has been exhausted'), { status: 409 });
+  }
 
   await db.prepare(`
     INSERT INTO subscription_payments (id, clinic_id, plan_id, billing_interval, razorpay_order_id, base_amount_inr, gst_amount_inr, total_amount_inr, status, created_at)
@@ -90,6 +131,7 @@ async function createRazorpaySubscriptionOrder(clinicId, planId, billingInterval
     payment_record_id: paymentId,
     razorpay_order_id: orderId,
     razorpay_key_id: env.RAZORPAY_KEY_ID,
+    gateway: gatewayOrder.gateway,
     currency: 'INR',
     amount_paise: Math.round(totalAmount * 100),
     plan: { id: plan.id, code: plan.code, name: plan.name, billing_interval: billingInterval },
@@ -116,10 +158,10 @@ async function verifyAndActivateSubscription({ clinicId, orderId, paymentId, sig
     }
 
     if (!signature) {
-      if (!env.IS_DEMO_ENV && !webhookVerified) {
-        throw Object.assign(new Error('Razorpay payment signature is required in production'), { status: 400 });
+      if (!isSimulatedCheckout() && !webhookVerified) {
+        throw Object.assign(new Error('Razorpay payment signature is required'), { status: 400 });
       }
-    } else if (!(env.IS_DEMO_ENV && signature.startsWith('demo_sig_'))) {
+    } else if (!(isSimulatedCheckout() && signature.startsWith('demo_sig_'))) {
       if (!env.RAZORPAY_KEY_SECRET) {
         throw Object.assign(new Error('RAZORPAY_KEY_SECRET not configured'), { status: 500 });
       }

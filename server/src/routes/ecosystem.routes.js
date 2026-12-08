@@ -480,14 +480,19 @@ router.post('/webhooks/razorpay', async (req, res) => {
 
     const entity = req.body?.payload?.payment?.entity || {};
     const notes = entity.notes || {};
-    if (eventType === 'payment.failed' && notes.order_id) {
-      await db.prepare("UPDATE subscription_payments SET status = 'FAILED' WHERE razorpay_order_id = ?").run(notes.order_id);
+    // notes are filled in by the payer's browser, so they are trusted only by the local demo.
+    const orderId = entity.order_id || (env.IS_DEMO_ENV ? notes.order_id : null);
+    if (eventType === 'payment.failed' && orderId) {
+      await db.prepare("UPDATE subscription_payments SET status = 'FAILED' WHERE razorpay_order_id = ? AND status != 'SUCCESS'").run(orderId);
     } else if (eventType === 'refund.processed' && entity.id) {
       await db.prepare("UPDATE subscription_payments SET status = 'REFUNDED' WHERE razorpay_payment_id = ?").run(entity.id);
-    } else if (['payment.captured', 'order.paid'].includes(eventType) && notes.clinic_id && notes.order_id) {
+    } else if (['payment.captured', 'order.paid'].includes(eventType) && orderId) {
+      const subscriptionOrder = await db.prepare('SELECT clinic_id FROM subscription_payments WHERE razorpay_order_id = ?').get(orderId);
       try {
         // The webhook HMAC was checked above; it replaces the browser checkout signature.
-        await verifyAndActivateSubscription({ clinicId: notes.clinic_id, orderId: notes.order_id, paymentId: entity.id, webhookVerified: Boolean(sig), paidPaise: entity.amount });
+        if (subscriptionOrder) {
+          await verifyAndActivateSubscription({ clinicId: subscriptionOrder.clinic_id, orderId, paymentId: entity.id, webhookVerified: Boolean(sig), paidPaise: entity.amount });
+        }
       } catch (err) {
         if (!err.status || err.status >= 500) {
           // Forget the event so Razorpay's retry is processed.

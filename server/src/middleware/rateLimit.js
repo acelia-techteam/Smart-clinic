@@ -1,10 +1,10 @@
 const { nowIso } = require('../db/database');
 
-function createRateLimiter({ windowMs = 60000, max = 400, name = 'api' } = {}) {
+function createRateLimiter({ windowMs = 60000, max = 400, name = 'api', keyBy = () => '' } = {}) {
   const buckets = new Map();
   return (req, res, next) => {
     if (process.env.DISABLE_RATE_LIMIT === 'true') return next();
-    const key = `${name}:${req.ip || '127.0.0.1'}`;
+    const key = `${name}:${req.ip || '127.0.0.1'}:${keyBy(req)}`;
     const now = Date.now();
     const timestamps = (buckets.get(key) || []).filter((t) => now - t < windowMs);
     if (timestamps.length >= max) {

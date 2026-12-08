@@ -6,6 +6,7 @@ const { authenticate, requireRole, requireTenant, logAudit, ok, fail, sanitizePh
 const { getOrCreateSession, issueNextToken, broadcastQueueUpdate, transitionQueueEntry } = require('../services/queueService');
 const { computeSuperAdminRevenueAnalytics, computeFinancialReconciliation, checkPlanEntitlement } = require('../services/billingService');
 const { createS3PresignedUrl, isCloudObjectStorageConfigured } = require('../services/fileStorageService');
+const { createRateLimiter } = require('../middleware/rateLimit');
 
 const router = createAsyncRouter();
 
@@ -335,7 +336,11 @@ router.get('/kiosk/:clinicId', async (req, res) => {
   });
 });
 
-router.post('/kiosk/:clinicId/checkin', async (req, res) => {
+// Tighter than the general API limit to slow down guessing of mobile numbers.
+// Counted per clinic too, so one busy lobby cannot lock out another behind the same proxy address.
+const kioskCheckinLimit = createRateLimiter({ windowMs: 60000, max: 20, name: 'kiosk', keyBy: (req) => req.params.clinicId });
+
+router.post('/kiosk/:clinicId/checkin', kioskCheckinLimit, async (req, res) => {
   return withSystemRlsBypass(async () => {
     const { phone_number, full_name, doctor_id, booking_ref, chief_complaint } = req.body || {};
     if (!phone_number && !booking_ref) return fail(res, 400, 'VALIDATION_ERROR', 'Mobile number or booking reference required');
@@ -383,13 +388,8 @@ router.post('/kiosk/:clinicId/checkin', async (req, res) => {
         return tok.token_number;
       });
       await broadcastQueueUpdate(clinic.id, existingAppt.doctor_id, 'queue.patient_joined', { token_number: tokenNumber });
-      return ok(res, {
-        mode: 'EXISTING_APPOINTMENT',
-        token_number: tokenNumber,
-        patient_name: existingAppt.patient_name,
-        doctor_name: existingAppt.doctor_name,
-        booking_ref: existingAppt.booking_ref,
-      });
+      // No name, doctor or booking details: anyone can type any mobile number here.
+      return ok(res, { mode: 'EXISTING_APPOINTMENT', token_number: tokenNumber });
     }
 
     if (!phone) {
@@ -429,7 +429,7 @@ router.post('/kiosk/:clinicId/checkin', async (req, res) => {
         INSERT INTO queue_entries (id, session_id, clinic_id, branch_id, doctor_id, appointment_id, patient_id, token_number, token_sequence, booking_type, queue_status, journey_stage, estimated_wait_minutes, issued_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'WALK_IN', 'WAITING', 'CHECKED_IN', 15, ?)
       `).run(uuid(), session.id, clinic.id, doc.primary_branch_id, doc.id, apptId, patient.id, tok.token_number, tok.token_sequence, now);
-      return { mode: 'KIOSK_WALK_IN', token_number: tok.token_number, patient_name: patient.full_name, booking_ref: ref, doctor_name: doc.full_name };
+      return { mode: 'KIOSK_WALK_IN', token_number: tok.token_number, booking_ref: ref, doctor_name: doc.full_name };
     });
 
     await broadcastQueueUpdate(clinic.id, doc.id, 'queue.patient_joined', { token_number: result.token_number });

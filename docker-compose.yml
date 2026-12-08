@@ -52,6 +52,8 @@ services:
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-prod_change_me_min_32_chars_access}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-prod_change_me_min_32_chars_refresh}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
       RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-whsec_prod_change_me_min_32_chars_secret}
     volumes:
       - api_data:/app/data
